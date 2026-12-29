@@ -1,0 +1,863 @@
+@os("macos")
+@link("objc")
+@framework("Metal")
+@framework("QuartzCore")
+@framework("AppKit")
+@framework("CoreGraphics")
+@framework("CoreText")
+
+import std:io
+
+/*
+ * CoreGeometry structs matching macOS ARM64/x86_64 C ABI.
+ */
+pub struct CGSize
+  width float
+  height float
+end
+
+pub struct CGRect
+  x float
+  y float
+  width float
+  height float
+end
+
+pub struct MTLOrigin
+  x uint64
+  y uint64
+  z uint64
+end
+
+pub struct MTLSize
+  width uint64
+  height uint64
+  depth uint64
+end
+
+pub struct MTLRegion
+  origin MTLOrigin
+  size MTLSize
+end
+
+/*
+ * Per-instance 2D primitive payload (128 bytes = 8 x float4 in Metal).
+ *   rect:      (x, y, w, h) — for line (kind=2): (x1, y1, x2, y2)
+ *   color:     primary RGBA (fill / shadow / line / gradient start / tint)
+ *   color2:    secondary RGBA (border / gradient end)
+ *   params:    (radius, border_w, softness_or_thickness, kind)
+ *              kind: 0 = rounded rect/circle (+border), 1 = shadow, 2 = line,
+ *                    3 = linear gradient, 4 = radial gradient, 5 = arc, 6 = triangle,
+ *                    7 = ellipse (+border), 8 = pie slice
+ *   clip_rect: (cx, cy, cw, ch) in logical points; cw <= 0 disables clipping
+ *   extra:     (grad_dir_x_or_a0, grad_dir_y_or_a1, clip_radius, p2x_or_pad)
+ *   xform:     (tx, ty, rot_rad, scale) GPU 2D transform around (tx, ty)
+ *   uv_rect:   (u0, v0, u1, v1) texture UV sub-rect (default 0,0,1,1)
+ */
+pub struct QuadInstance
+  x f32
+  y f32
+  w f32
+  h f32
+  r f32
+  g f32
+  b f32
+  a f32
+  r2 f32
+  g2 f32
+  b2 f32
+  a2 f32
+  radius f32
+  border_w f32
+  softness f32
+  kind f32
+  cx f32
+  cy f32
+  cw f32
+  ch f32
+  gx f32
+  gy f32
+  cr f32
+  p2x f32
+  tx f32
+  ty f32
+  rot f32
+  scl f32
+  u0 f32
+  v0 f32
+  u1 f32
+  v1 f32
+end
+
+pub struct TextureHandle
+  mtl_tex *void
+  width int64
+  height int64
+end
+
+extern fun objc_getClass(name *char) *void as mtl_get_class
+extern fun sel_registerName(name *char) *void as mtl_sel
+extern fun objc_autoreleasePoolPush() *void as mtl_pool_push
+extern fun objc_autoreleasePoolPop(pool *void) as mtl_pool_pop
+extern fun MTLCreateSystemDefaultDevice() *void
+
+extern fun CGColorSpaceCreateDeviceRGB() *void
+extern fun CGColorSpaceRelease(cs *void)
+extern fun CGBitmapContextCreate(data *void, w uint64, h uint64, bpc uint64, bpr uint64, cs *void, info uint32) *void
+extern fun CGContextRelease(ctx *void)
+extern fun CGContextDrawImage(ctx *void, rect CGRect, image *void)
+extern fun CGContextSetTextPosition(ctx *void, x float, y float)
+extern fun CGContextTranslateCTM(ctx *void, tx float, ty float)
+extern fun CGContextScaleCTM(ctx *void, sx float, sy float)
+extern fun CGContextClearRect(ctx *void, rect CGRect)
+extern fun CTLineCreateWithAttributedString(attr_str *void) *void
+extern fun CTLineDraw(line *void, ctx *void)
+extern fun CTLineGetBoundsWithOptions(line *void, options uint64) CGRect
+extern fun CTFontCreateWithName(name *void, size float, matrix *void) *void
+extern fun CTFontGetAscent(font *void) float
+extern fun CTFontGetDescent(font *void) float
+extern fun CTFontGetLeading(font *void) float
+extern fun CTFontManagerRegisterFontsForURL(url *void, scope uint32, err *void) int8
+extern fun CFRelease(obj *void)
+
+extern fun objc_msgSend(self *void, op *void) *void as mtl_id
+extern fun objc_msgSend(self *void, op *void) uint64 as mtl_u64
+extern fun objc_msgSend(self *void, op *void) CGRect as mtl_rect
+extern fun objc_msgSend(self *void, op *void) as mtl_void
+extern fun objc_msgSend(self *void, op *void, val *char) *void as mtl_id_cstr
+extern fun objc_msgSend(self *void, op *void, val *void) *void as mtl_id_id
+extern fun objc_msgSend(self *void, op *void, val uint64) *void as mtl_id_u64
+extern fun objc_msgSend(self *void, op *void, val *void) as mtl_void_id
+extern fun objc_msgSend(self *void, op *void, val int8) as mtl_void_bool
+extern fun objc_msgSend(self *void, op *void, val uint64) as mtl_void_u64
+extern fun objc_msgSend(self *void, op *void, val float) as mtl_void_f64
+extern fun objc_msgSend(self *void, op *void, sz CGSize) as mtl_void_size
+extern fun objc_msgSend(self *void, op *void, fr CGRect) *void as mtl_id_rect
+extern fun objc_msgSend(self *void, op *void, fr CGRect) as mtl_void_rect
+extern fun objc_msgSend(self *void, op *void, r float, g float, b float, a float) *void as mtl_color_rgba
+extern fun objc_msgSend(self *void, op *void, r float, g float, b float, a float) as mtl_void_clear_color
+extern fun objc_msgSend(self *void, op *void, src *void, opts *void, err *void) *void as mtl_new_lib
+extern fun objc_msgSend(self *void, op *void, desc *void, err *void) *void as mtl_new_pso
+extern fun objc_msgSend(self *void, op *void, bytes *void, len uint64, opts uint64) *void as mtl_new_buf
+extern fun objc_msgSend(self *void, op *void, bytes *void, len uint64, idx uint64) as mtl_set_bytes
+extern fun objc_msgSend(self *void, op *void, buf *void, offset uint64, idx uint64) as mtl_set_buf
+extern fun objc_msgSend(self *void, op *void, tex *void, idx uint64) as mtl_set_frag_tex
+extern fun objc_msgSend(self *void, op *void, prim uint64, start uint64, count uint64, inst uint64) as mtl_draw_inst
+extern fun objc_msgSend(self *void, op *void, pf uint64, w uint64, h uint64, mip int8) *void as mtl_tex_desc
+extern fun objc_msgSend(self *void, op *void, region *void, mip uint64, bytes *void, bpr uint64) as mtl_tex_replace
+extern fun objc_msgSend(self *void, op *void, str *void, attrs *void) *void as mtl_init_attr_str
+extern fun objc_msgSend(self *void, op *void, obj *void, key *void) *void as mtl_dict_obj_key
+extern fun objc_msgSend(self *void, op *void, rect *void, ctx *void, hints *void) *void as mtl_cg_image
+extern fun malloc(size uint64) *void as mtl_malloc
+extern fun free(ptr *void) as mtl_free
+extern fun system(cmd *char) int32 as mtl_system
+
+fun mtl_ns_string(text string) *void
+  unsafe
+    return mtl_id_cstr(
+      mtl_get_class("NSString" as *char),
+      mtl_sel("stringWithUTF8String:" as *char),
+      text as *char
+    )
+  end
+end
+
+fun metal_shader_source() string
+  return "#include <metal_stdlib>\nusing namespace metal;\nstruct Quad {\n  float4 rect;\n  float4 color;\n  float4 color2;\n  float4 params;\n  float4 clip_rect;\n  float4 extra;\n  float4 xform;\n  float4 uv_rect;\n};\nstruct VOut {\n  float4 pos [[position]];\n  float2 screen_px;\n  float2 local_px;\n  float2 half_sz;\n  float2 uv;\n  float4 color;\n  float4 color2;\n  float4 params;\n  float4 clip_rect;\n  float4 extra;\n  float4 line_pts;\n};\nvertex VOut vs_quad(\n  uint vid [[vertex_id]],\n  uint iid [[instance_id]],\n  constant Quad *quads [[buffer(0)]],\n  constant float2 &viewport [[buffer(1)]]\n) {\n  const float2 corners[6] = {\n    float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0),\n    float2(1.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0)\n  };\n  Quad q = quads[iid];\n  float2 c = corners[vid];\n  float kind = q.params.w;\n  float2 box_pos = q.rect.xy;\n  float2 box_sz = q.rect.zw;\n  float pad = 0.0;\n  if (kind == 1.0) {\n    pad = q.params.z * 2.5 + 2.0;\n    box_pos -= float2(pad);\n    box_sz += float2(pad * 2.0);\n  } else if (kind == 2.0) {\n    float half_t = q.params.z * 0.5 + 2.0;\n    float2 mn = min(q.rect.xy, q.rect.zw) - float2(half_t);\n    float2 mx = max(q.rect.xy, q.rect.zw) + float2(half_t);\n    box_pos = mn;\n    box_sz = mx - mn;\n  } else if (kind == 6.0) {\n    float2 p0 = q.rect.xy;\n    float2 p1 = q.rect.zw;\n    float2 p2 = float2(q.extra.x, q.extra.y);\n    float2 mn = min(p0, min(p1, p2)) - float2(2.0);\n    float2 mx = max(p0, max(p1, p2)) + float2(2.0);\n    box_pos = mn;\n    box_sz = mx - mn;\n  }\n  float2 px = box_pos + c * box_sz;\n  float2 sc = px;\n  if (q.xform.w != 0.0) {\n    float s = q.xform.w;\n    float ang = q.xform.z;\n    float ca = cos(ang);\n    float sa = sin(ang);\n    float2 scaled = px * s;\n    sc = float2(scaled.x * ca - scaled.y * sa, scaled.x * sa + scaled.y * ca) + q.xform.xy;\n  }\n  float2 ndc = float2((sc.x / viewport.x) * 2.0 - 1.0, 1.0 - (sc.y / viewport.y) * 2.0);\n  VOut o;\n  o.pos = float4(ndc, 0.0, 1.0);\n  o.screen_px = sc;\n  o.uv = mix(q.uv_rect.xy, q.uv_rect.zw, c);\n  o.color = q.color;\n  o.color2 = q.color2;\n  o.params = q.params;\n  o.clip_rect = q.clip_rect;\n  o.extra = q.extra;\n  o.line_pts = q.rect;\n  if (kind == 1.0) {\n    o.half_sz = q.rect.zw * 0.5;\n    o.local_px = px - (q.rect.xy + o.half_sz);\n  } else {\n    o.half_sz = box_sz * 0.5;\n    o.local_px = c * box_sz - o.half_sz;\n  }\n  return o;\n}\nstatic inline float sd_rounded_box(float2 p, float2 b, float r) {\n  float rad = min(r, min(b.x, b.y));\n  float2 d = abs(p) - (b - float2(rad));\n  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - rad;\n}\nstatic inline float sd_triangle(float2 p, float2 p0, float2 p1, float2 p2) {\n  float2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;\n  float2 v0 = p - p0, v1 = p - p1, v2 = p - p2;\n  float2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 0.0001), 0.0, 1.0);\n  float2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 0.0001), 0.0, 1.0);\n  float2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 0.0001), 0.0, 1.0);\n  float s = sign(e0.x * e2.y - e0.y * e2.x);\n  float2 d = min(min(float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),\n                     float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),\n                     float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));\n  return -sqrt(d.x) * sign(d.y);\n}\nstatic inline bool in_clip(float2 p, float4 cr, float rad) {\n  if (cr.z <= 0.0) return true;\n  float2 hs = cr.zw * 0.5;\n  return sd_rounded_box(p - (cr.xy + hs), hs, rad) <= 0.0;\n}\nfragment float4 fs_quad(VOut in [[stage_in]]) {\n  if (!in_clip(in.screen_px, in.clip_rect, in.extra.z)) discard_fragment();\n  float kind = in.params.w;\n  if (kind == 1.0) {\n    float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n    float soft = max(in.params.z, 1.0);\n    float a = 1.0 - smoothstep(-soft * 0.25, soft * 1.6, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 2.0) {\n    float2 p0 = in.line_pts.xy;\n    float2 p1 = in.line_pts.zw;\n    float2 pa = (in.local_px + in.half_sz) + min(p0, p1) - float2(in.params.z * 0.5 + 2.0) - p0;\n    float2 ba = p1 - p0;\n    float denom = max(dot(ba, ba), 0.0001);\n    float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);\n    float dist = length(pa - ba * h) - in.params.z * 0.5;\n    float aa = max(fwidth(dist), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 5.0) {\n    float dist_r = abs(length(in.local_px) - in.params.x) - in.params.z * 0.5;\n    float ang = atan2(in.local_px.y, in.local_px.x);\n    if (ang < 0.0) ang += 6.2831853;\n    float a0 = in.extra.x;\n    float a1 = in.extra.y;\n    float sweep = a1 - a0;\n    if (sweep < 0.0) sweep += 6.2831853;\n    float rel = ang - a0;\n    if (rel < 0.0) rel += 6.2831853;\n    if (rel > sweep) discard_fragment();\n    float aa = max(fwidth(dist_r), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist_r);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 6.0) {\n    float2 p0 = in.line_pts.xy;\n    float2 p1 = in.line_pts.zw;\n    float2 p2 = float2(in.extra.x, in.extra.y);\n    float2 pt = (in.local_px + in.half_sz) + min(p0, min(p1, p2)) - float2(2.0);\n    float dist = sd_triangle(pt, p0, p1, p2);\n    float aa = max(fwidth(dist), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 7.0) {\n    float2 p = in.local_px / max(in.half_sz, float2(0.0001));\n    float dist = (length(p) - 1.0) * min(in.half_sz.x, in.half_sz.y);\n    float aa = max(fwidth(dist), 0.75);\n    float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n    if (outer_a <= 0.001) discard_fragment();\n    float bw = in.params.y;\n    if (bw > 0.0) {\n      float mask = smoothstep(-aa, aa, dist + bw);\n      float4 rgb = mix(in.color, in.color2, mask);\n      return float4(rgb.rgb, rgb.a * outer_a);\n    }\n    return float4(in.color.rgb, in.color.a * outer_a);\n  }\n  if (kind == 8.0) {\n    float dist_r = length(in.local_px) - in.params.x;\n    float ang = atan2(in.local_px.y, in.local_px.x);\n    if (ang < 0.0) ang += 6.2831853;\n    float a0 = in.extra.x;\n    float a1 = in.extra.y;\n    float sweep = a1 - a0;\n    if (sweep < 0.0) sweep += 6.2831853;\n    float rel = ang - a0;\n    if (rel < 0.0) rel += 6.2831853;\n    if (rel > sweep) discard_fragment();\n    float aa = max(fwidth(dist_r), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist_r);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n  float aa = max(fwidth(dist), 0.75);\n  float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n  if (outer_a <= 0.001) discard_fragment();\n  float4 base_col = in.color;\n  if (kind == 3.0) {\n    float2 dir = in.extra.xy;\n    float t = clamp(dot(in.uv - 0.5, dir) + 0.5, 0.0, 1.0);\n    base_col = mix(in.color, in.color2, t);\n  } else if (kind == 4.0) {\n    float t = clamp(length(in.local_px) / max(min(in.half_sz.x, in.half_sz.y), 0.0001), 0.0, 1.0);\n    base_col = mix(in.color, in.color2, t);\n  }\n  float bw = in.params.y;\n  if (bw > 0.0 && kind != 3.0 && kind != 4.0) {\n    float inner = dist + bw;\n    float border_mask = smoothstep(-aa, aa, inner);\n    float4 rgb = mix(base_col, in.color2, border_mask);\n    return float4(rgb.rgb, rgb.a * outer_a);\n  }\n  return float4(base_col.rgb, base_col.a * outer_a);\n}\nfragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n  if (!in_clip(in.screen_px, in.clip_rect, in.extra.z)) discard_fragment();\n  float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n  float aa = max(fwidth(dist), 0.75);\n  float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n  if (outer_a <= 0.001) discard_fragment();\n  constexpr sampler smp(filter::linear, address::clamp_to_edge);\n  float4 s = tex.sample(smp, in.uv);\n  float4 out_c = s * in.color;\n  return float4(out_c.rgb, out_c.a * outer_a);\n}\n"
+end
+
+pub struct MetalState
+  device *void
+  queue *void
+  layer *void
+  pipeline *void
+  tex_pipeline *void
+  pool *void
+  cmd_buf *void
+  drawable *void
+  encoder *void
+  width float
+  height float
+  scale float
+  sync_present bool
+end
+
+fun make_pso(dev *void, vs *void, fs *void) *void
+  unsafe
+    let pso_desc *void = mtl_id(mtl_get_class("MTLRenderPipelineDescriptor" as *char), mtl_sel("alloc" as *char))
+    pso_desc = mtl_id(pso_desc, mtl_sel("init" as *char))
+    mtl_void_id(pso_desc, mtl_sel("setVertexFunction:" as *char), vs)
+    mtl_void_id(pso_desc, mtl_sel("setFragmentFunction:" as *char), fs)
+
+    let attachments *void = mtl_id(pso_desc, mtl_sel("colorAttachments" as *char))
+    let att0 *void = mtl_id_u64(attachments, mtl_sel("objectAtIndexedSubscript:" as *char), 0)
+    mtl_void_u64(att0, mtl_sel("setPixelFormat:" as *char), 80)
+    mtl_void_bool(att0, mtl_sel("setBlendingEnabled:" as *char), 1)
+    mtl_void_u64(att0, mtl_sel("setSourceRGBBlendFactor:" as *char), 4)
+    mtl_void_u64(att0, mtl_sel("setDestinationRGBBlendFactor:" as *char), 5)
+    mtl_void_u64(att0, mtl_sel("setSourceAlphaBlendFactor:" as *char), 4)
+    mtl_void_u64(att0, mtl_sel("setDestinationAlphaBlendFactor:" as *char), 5)
+
+    let pso_err *void = null
+    let pso *void = mtl_new_pso(
+      dev,
+      mtl_sel("newRenderPipelineStateWithDescriptor:error:" as *char),
+      pso_desc,
+      (&pso_err) as *void
+    )
+    mtl_void(pso_desc, mtl_sel("release" as *char))
+    return pso
+  end
+end
+
+pub fun metal_create(view *void, width float, height float, scale float) MetalState
+  unsafe
+    let dev *void = MTLCreateSystemDefaultDevice()
+    if dev == null then
+      io:eprintln("drwtx: MTLCreateSystemDefaultDevice failed")
+      return MetalState(null, null, null, null, null, null, null, null, null, width, height, scale, false)
+    end
+
+    let queue *void = mtl_id(dev, mtl_sel("newCommandQueue" as *char))
+    let layer *void = mtl_id(mtl_get_class("CAMetalLayer" as *char), mtl_sel("layer" as *char))
+    mtl_void_id(layer, mtl_sel("setDevice:" as *char), dev)
+    mtl_void_u64(layer, mtl_sel("setPixelFormat:" as *char), 80)
+    mtl_void_bool(layer, mtl_sel("setFramebufferOnly:" as *char), 1)
+    mtl_void_bool(layer, mtl_sel("setOpaque:" as *char), 0)
+    mtl_void_u64(layer, mtl_sel("setMaximumDrawableCount:" as *char), 3)
+    mtl_void_f64(layer, mtl_sel("setContentsScale:" as *char), scale)
+    mtl_void_id(layer, mtl_sel("setContentsGravity:" as *char), mtl_ns_string("topLeft"))
+
+    let sz CGSize = CGSize(width * scale, height * scale)
+    mtl_void_size(layer, mtl_sel("setDrawableSize:" as *char), sz)
+
+    if view != null then
+      let fr CGRect = mtl_rect(view, mtl_sel("bounds" as *char))
+      let metal_view *void = mtl_id(mtl_get_class("NSView" as *char), mtl_sel("alloc" as *char))
+      metal_view = mtl_id_rect(metal_view, mtl_sel("initWithFrame:" as *char), fr)
+      mtl_void_u64(metal_view, mtl_sel("setAutoresizingMask:" as *char), 18)
+      mtl_void_id(metal_view, mtl_sel("setLayer:" as *char), layer)
+      mtl_void_bool(metal_view, mtl_sel("setWantsLayer:" as *char), 1)
+      mtl_void_id(view, mtl_sel("addSubview:" as *char), metal_view)
+      mtl_void_rect(layer, mtl_sel("setFrame:" as *char), fr)
+    end
+
+    let err *void = null
+    let lib *void = mtl_new_lib(
+      dev,
+      mtl_sel("newLibraryWithSource:options:error:" as *char),
+      mtl_ns_string(metal_shader_source()),
+      null,
+      (&err) as *void
+    )
+    if lib == null then
+      io:eprintln("drwtx: failed to compile Metal shaders")
+      return MetalState(dev, queue, layer, null, null, null, null, null, null, width, height, scale, false)
+    end
+
+    let vs *void = mtl_id_id(lib, mtl_sel("newFunctionWithName:" as *char), mtl_ns_string("vs_quad"))
+    let fs *void = mtl_id_id(lib, mtl_sel("newFunctionWithName:" as *char), mtl_ns_string("fs_quad"))
+    let fs_tex *void = mtl_id_id(lib, mtl_sel("newFunctionWithName:" as *char), mtl_ns_string("fs_tex"))
+
+    let pso *void = make_pso(dev, vs, fs)
+    let tex_pso *void = make_pso(dev, vs, fs_tex)
+    if pso == null ||
+       tex_pso == null then
+      io:eprintln("drwtx: failed to create Metal render pipeline")
+    end
+
+    mtl_void(vs, mtl_sel("release" as *char))
+    mtl_void(fs, mtl_sel("release" as *char))
+    mtl_void(fs_tex, mtl_sel("release" as *char))
+    mtl_void(lib, mtl_sel("release" as *char))
+
+    return MetalState(dev, queue, layer, pso, tex_pso, null, null, null, null, width, height, scale, false)
+  end
+end
+
+pub fun metal_resize(mut st MetalState, width float, height float, scale float)
+  if width <= 0.0 ||
+     height <= 0.0 then
+    return
+  end
+  if st.width == width &&
+     st.height == height &&
+     st.scale == scale then
+    return
+  end
+  st.width = width
+  st.height = height
+  st.scale = scale
+  unsafe
+    if st.layer == null then
+      return
+    end
+    let cat *void = mtl_get_class("CATransaction" as *char)
+    mtl_void(cat, mtl_sel("begin" as *char))
+    mtl_void_bool(cat, mtl_sel("setDisableActions:" as *char), 1)
+    mtl_void_f64(st.layer, mtl_sel("setContentsScale:" as *char), scale)
+    let sz CGSize = CGSize(width * scale, height * scale)
+    mtl_void_size(st.layer, mtl_sel("setDrawableSize:" as *char), sz)
+    let fr CGRect = CGRect(0.0, 0.0, width, height)
+    mtl_void_rect(st.layer, mtl_sel("setFrame:" as *char), fr)
+    mtl_void(cat, mtl_sel("commit" as *char))
+  end
+end
+
+pub fun metal_begin(mut st MetalState, r float, g float, b float, a float) bool
+  unsafe
+    if st.layer == null ||
+       st.queue == null ||
+       st.pipeline == null then
+      return false
+    end
+
+    let pool *void = mtl_pool_push()
+    let drawable *void = mtl_id(st.layer, mtl_sel("nextDrawable" as *char))
+    if drawable == null then
+      mtl_pool_pop(pool)
+      return false
+    end
+
+    let tex *void = mtl_id(drawable, mtl_sel("texture" as *char))
+    let rpd *void = mtl_id(mtl_get_class("MTLRenderPassDescriptor" as *char), mtl_sel("renderPassDescriptor" as *char))
+    let attachments *void = mtl_id(rpd, mtl_sel("colorAttachments" as *char))
+    let att0 *void = mtl_id_u64(attachments, mtl_sel("objectAtIndexedSubscript:" as *char), 0)
+    mtl_void_id(att0, mtl_sel("setTexture:" as *char), tex)
+    mtl_void_u64(att0, mtl_sel("setLoadAction:" as *char), 2)
+    mtl_void_u64(att0, mtl_sel("setStoreAction:" as *char), 1)
+    mtl_void_clear_color(att0, mtl_sel("setClearColor:" as *char), r, g, b, a)
+
+    let cmd_buf *void = mtl_id(st.queue, mtl_sel("commandBuffer" as *char))
+    let enc *void = mtl_id_id(cmd_buf, mtl_sel("renderCommandEncoderWithDescriptor:" as *char), rpd)
+
+    st.pool = pool
+    st.drawable = drawable
+    st.cmd_buf = cmd_buf
+    st.encoder = enc
+    return true
+  end
+end
+
+/*
+ * Flush queued 2D SDF primitives to the active render encoder (single instanced draw).
+ */
+pub fun metal_flush_quads(&st MetalState, quads_ptr *QuadInstance, quad_count int64)
+  unsafe
+    if st.encoder == null ||
+       quad_count <= 0 ||
+       quads_ptr == null then
+      return
+    end
+
+    let byte_len uint64 = (quad_count * 128) as uint64
+    let vp [2]f32
+    vp[0] = st.width as f32
+    vp[1] = st.height as f32
+
+    mtl_void_id(st.encoder, mtl_sel("setRenderPipelineState:" as *char), st.pipeline)
+    mtl_set_bytes(st.encoder, mtl_sel("setVertexBytes:length:atIndex:" as *char), (&vp[0]) as *void, 8, 1)
+    if byte_len <= 4096 then
+      mtl_set_bytes(st.encoder, mtl_sel("setVertexBytes:length:atIndex:" as *char), quads_ptr as *void, byte_len, 0)
+      mtl_draw_inst(st.encoder, mtl_sel("drawPrimitives:vertexStart:vertexCount:instanceCount:" as *char), 3, 0, 6, quad_count as uint64)
+    else
+      let buf *void = mtl_new_buf(
+        st.device,
+        mtl_sel("newBufferWithBytes:length:options:" as *char),
+        quads_ptr as *void,
+        byte_len,
+        0
+      )
+      mtl_set_buf(st.encoder, mtl_sel("setVertexBuffer:offset:atIndex:" as *char), buf, 0, 0)
+      mtl_draw_inst(st.encoder, mtl_sel("drawPrimitives:vertexStart:vertexCount:instanceCount:" as *char), 3, 0, 6, quad_count as uint64)
+      mtl_void(buf, mtl_sel("release" as *char))
+    end
+  end
+end
+
+/*
+ * Draw a single textured quad (image or rasterized CoreText string) immediately
+ * after callers flush queued SDF primitives to preserve exact z-order.
+ */
+pub fun metal_draw_texture(&st MetalState, mtl_tex *void, q QuadInstance)
+  unsafe
+    if st.encoder == null ||
+       st.tex_pipeline == null ||
+       mtl_tex == null then
+      return
+    end
+
+    let vp [2]f32
+    vp[0] = st.width as f32
+    vp[1] = st.height as f32
+
+    mtl_void_id(st.encoder, mtl_sel("setRenderPipelineState:" as *char), st.tex_pipeline)
+    mtl_set_bytes(st.encoder, mtl_sel("setVertexBytes:length:atIndex:" as *char), (&vp[0]) as *void, 8, 1)
+    mtl_set_bytes(st.encoder, mtl_sel("setVertexBytes:length:atIndex:" as *char), (&q) as *void, 128, 0)
+    mtl_set_frag_tex(st.encoder, mtl_sel("setFragmentTexture:atIndex:" as *char), mtl_tex, 0)
+    mtl_draw_inst(st.encoder, mtl_sel("drawPrimitives:vertexStart:vertexCount:instanceCount:" as *char), 3, 0, 6, 1)
+  end
+end
+
+pub fun metal_end(mut st MetalState, quads_ptr *QuadInstance, quad_count int64)
+  unsafe
+    if st.encoder == null then
+      return
+    end
+
+    metal_flush_quads(&st, quads_ptr, quad_count)
+    mtl_void(st.encoder, mtl_sel("endEncoding" as *char))
+    mtl_void_id(st.cmd_buf, mtl_sel("presentDrawable:" as *char), st.drawable)
+    mtl_void(st.cmd_buf, mtl_sel("commit" as *char))
+    if st.pool != null then
+      mtl_pool_pop(st.pool)
+    end
+
+    st.pool = null
+    st.cmd_buf = null
+    st.drawable = null
+    st.encoder = null
+  end
+end
+
+/*
+ * Create an offscreen render-target `MTLTexture` (`BGRA8Unorm = 80`,
+ * `MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget = 5`).
+ */
+pub fun metal_create_render_target(&st MetalState, width int64, height int64) TextureHandle
+  unsafe
+    if st.device == null ||
+       width <= 0 ||
+       height <= 0 then
+      return TextureHandle(null, 0, 0)
+    end
+    let desc *void = mtl_tex_desc(
+      mtl_get_class("MTLTextureDescriptor" as *char),
+      mtl_sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:" as *char),
+      80,
+      width as uint64,
+      height as uint64,
+      0
+    )
+    mtl_void_u64(desc, mtl_sel("setUsage:" as *char), 5)
+    let tex *void = mtl_id_id(st.device, mtl_sel("newTextureWithDescriptor:" as *char), desc)
+    if tex == null then
+      return TextureHandle(null, 0, 0)
+    end
+    return TextureHandle(tex, width, height)
+  end
+end
+
+/*
+ * Rasterize an SVG file using macOS built-in `qlmanage` into a temp PNG and
+ * load it as a crisp GPU `MTLTexture`.
+ */
+pub fun metal_load_svg(&st MetalState, path string, size int64) TextureHandle
+  if path.len == 0 ||
+     size <= 0 then
+    unsafe
+      return TextureHandle(null, 0, 0)
+    end
+  end
+  unsafe
+    let src_path string = path
+    let bundle *void = mtl_id(mtl_get_class("NSBundle" as *char), mtl_sel("mainBundle" as *char))
+    let resolved *void = mtl_ns_string(path)
+    let fm *void = mtl_id(mtl_get_class("NSFileManager" as *char), mtl_sel("defaultManager" as *char))
+    let exists uint64 = mtl_id_id(fm, mtl_sel("fileExistsAtPath:" as *char), resolved) as uint64
+    if exists == 0 &&
+       bundle != null then
+      let res_dir *void = mtl_id(bundle, mtl_sel("resourcePath" as *char))
+      if res_dir != null then
+        let full_ns *void = mtl_id_id(res_dir, mtl_sel("stringByAppendingPathComponent:" as *char), resolved)
+        let cstr *char = mtl_id(full_ns, mtl_sel("UTF8String" as *char)) as *char
+        if cstr != null then
+          src_path = cstr as string
+        end
+      end
+    end
+    let cmd string = "rm -rf /tmp/drwtx_svg && mkdir -p /tmp/drwtx_svg && qlmanage -t -s |size| -o /tmp/drwtx_svg \"|src_path|\" >/dev/null 2>&1"
+    mtl_system(cmd as *char)
+    let base string = src_path
+    let sl int64 = -1
+    for i in 0..base.len do
+      if base[i] == '/' then
+        sl = i
+      end
+    end
+    if sl >= 0 &&
+       sl + 1 < base.len then
+      base = base[sl + 1..base.len]
+    end
+    let out_png string = "/tmp/drwtx_svg/|base|.png"
+    return metal_load_texture(st, out_png)
+  end
+end
+
+/*
+ * Begin rendering into an offscreen `MTLTexture` render target.
+ */
+pub fun metal_begin_target(mut st MetalState, target_tex *void, width float, height float, r float, g float, b float, a float) bool
+  unsafe
+    if st.queue == null ||
+       st.pipeline == null ||
+       target_tex == null then
+      return false
+    end
+    let pool *void = mtl_pool_push()
+    let rpd *void = mtl_id(mtl_get_class("MTLRenderPassDescriptor" as *char), mtl_sel("renderPassDescriptor" as *char))
+    let attachments *void = mtl_id(rpd, mtl_sel("colorAttachments" as *char))
+    let att0 *void = mtl_id_u64(attachments, mtl_sel("objectAtIndexedSubscript:" as *char), 0)
+    mtl_void_id(att0, mtl_sel("setTexture:" as *char), target_tex)
+    mtl_void_u64(att0, mtl_sel("setLoadAction:" as *char), 2)
+    mtl_void_u64(att0, mtl_sel("setStoreAction:" as *char), 1)
+    mtl_void_clear_color(att0, mtl_sel("setClearColor:" as *char), r, g, b, a)
+    let cmd_buf *void = mtl_id(st.queue, mtl_sel("commandBuffer" as *char))
+    let enc *void = mtl_id_id(cmd_buf, mtl_sel("renderCommandEncoderWithDescriptor:" as *char), rpd)
+    st.pool = pool
+    st.drawable = null
+    st.cmd_buf = cmd_buf
+    st.encoder = enc
+    st.width = width
+    st.height = height
+    return true
+  end
+end
+
+/*
+ * Finish and commit an offscreen render-target pass (without presenting).
+ */
+pub fun metal_end_target(mut st MetalState, quads_ptr *QuadInstance, quad_count int64, orig_w float, orig_h float)
+  unsafe
+    if st.encoder == null then
+      return
+    end
+    metal_flush_quads(&st, quads_ptr, quad_count)
+    mtl_void(st.encoder, mtl_sel("endEncoding" as *char))
+    mtl_void(st.cmd_buf, mtl_sel("commit" as *char))
+    if st.pool != null then
+      mtl_pool_pop(st.pool)
+    end
+    st.pool = null
+    st.cmd_buf = null
+    st.drawable = null
+    st.encoder = null
+    st.width = orig_w
+    st.height = orig_h
+  end
+end
+
+/*
+ * Create an `MTLTexture` (`RGBA8Unorm = 70`) from raw tightly-packed RGBA pixels.
+ */
+pub fun metal_create_texture_rgba(&st MetalState, pixels *void, width int64, height int64) TextureHandle
+  unsafe
+    if st.device == null ||
+       pixels == null ||
+       width <= 0 ||
+       height <= 0 then
+      return TextureHandle(null, 0, 0)
+    end
+
+    let desc *void = mtl_tex_desc(
+      mtl_get_class("MTLTextureDescriptor" as *char),
+      mtl_sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:" as *char),
+      70,
+      width as uint64,
+      height as uint64,
+      0
+    )
+    let tex *void = mtl_id_id(st.device, mtl_sel("newTextureWithDescriptor:" as *char), desc)
+    if tex == null then
+      return TextureHandle(null, 0, 0)
+    end
+
+    let region [6]uint64
+    region[0] = 0
+    region[1] = 0
+    region[2] = 0
+    region[3] = width as uint64
+    region[4] = height as uint64
+    region[5] = 1
+    mtl_tex_replace(tex, mtl_sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:" as *char), (&region[0]) as *void, 0, pixels, (width * 4) as uint64)
+    return TextureHandle(tex, width, height)
+  end
+end
+
+/*
+ * Decode an image file (PNG/JPEG/etc.) via AppKit `NSImage` + CoreGraphics
+ * into an RGBA `MTLTexture`.
+ */
+pub fun metal_load_texture(&st MetalState, path string) TextureHandle
+  unsafe
+    if st.device == null ||
+       path.len == 0 then
+      return TextureHandle(null, 0, 0)
+    end
+
+    let pool *void = mtl_pool_push()
+    let img *void = mtl_id(mtl_get_class("NSImage" as *char), mtl_sel("alloc" as *char))
+    img = mtl_id_id(img, mtl_sel("initWithContentsOfFile:" as *char), mtl_ns_string(path))
+    if img == null then
+      let bundle *void = mtl_id(mtl_get_class("NSBundle" as *char), mtl_sel("mainBundle" as *char))
+      if bundle != null then
+        let res_dir *void = mtl_id(bundle, mtl_sel("resourcePath" as *char))
+        if res_dir != null then
+          let full_path *void = mtl_id_id(res_dir, mtl_sel("stringByAppendingPathComponent:" as *char), mtl_ns_string(path))
+          img = mtl_id(mtl_get_class("NSImage" as *char), mtl_sel("alloc" as *char))
+          img = mtl_id_id(img, mtl_sel("initWithContentsOfFile:" as *char), full_path)
+        end
+      end
+    end
+    if img == null then
+      mtl_pool_pop(pool)
+      return TextureHandle(null, 0, 0)
+    end
+
+    let cg_img *void = mtl_cg_image(img, mtl_sel("CGImageForProposedRect:context:hints:" as *char), null, null, null)
+    if cg_img == null then
+      mtl_void(img, mtl_sel("release" as *char))
+      mtl_pool_pop(pool)
+      return TextureHandle(null, 0, 0)
+    end
+
+    /*
+     * Works for PNG, JPEG, WebP, GIF, TIFF, BMP, HEIC, and multi-rep ICNS:
+     * pick the largest pixel representation when available, falling back to
+     * `img.size` for vector/PDF/single-size sources.
+     */
+    let reps *void = mtl_id(img, mtl_sel("representations" as *char))
+    let rep_count uint64 = mtl_u64(reps, mtl_sel("count" as *char))
+    let w int64 = 0
+    let h int64 = 0
+    let ri uint64 = 0
+    while ri < rep_count do
+      let rep *void = mtl_id_u64(reps, mtl_sel("objectAtIndexedSubscript:" as *char), ri)
+      let rw int64 = mtl_u64(rep, mtl_sel("pixelsWide" as *char)) as int64
+      let rh int64 = mtl_u64(rep, mtl_sel("pixelsHigh" as *char)) as int64
+      if rw > w then
+        w = rw
+        h = rh
+      end
+      ri += 1
+    end
+    if w <= 0 ||
+       h <= 0 then
+      let fr_img CGRect = mtl_rect(img, mtl_sel("alignmentRect" as *char))
+      w = fr_img.width as int64
+      h = fr_img.height as int64
+    end
+    if w <= 0 ||
+       h <= 0 then
+      mtl_void(img, mtl_sel("release" as *char))
+      mtl_pool_pop(pool)
+      return TextureHandle(null, 0, 0)
+    end
+
+    let bpr uint64 = (w * 4) as uint64
+    let buf *void = mtl_malloc(bpr * (h as uint64))
+    let cs *void = CGColorSpaceCreateDeviceRGB()
+    /* kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (0) */
+    let ctx *void = CGBitmapContextCreate(buf, w as uint64, h as uint64, 8, bpr, cs, 1)
+    let fr CGRect = CGRect(0.0, 0.0, w as float, h as float)
+    CGContextClearRect(ctx, fr)
+    CGContextDrawImage(ctx, fr, cg_img)
+    let out TextureHandle = metal_create_texture_rgba(st, buf, w, h)
+    CGContextRelease(ctx)
+    CGColorSpaceRelease(cs)
+    mtl_free(buf)
+    mtl_void(img, mtl_sel("release" as *char))
+    mtl_pool_pop(pool)
+    return out
+  end
+end
+
+/*
+ * Register a custom font file (`.ttf`, `.otf`, `.ttc`) for the current process
+ * using CoreText so it can be used by PostScript name in `draw_text` and
+ * `measure_text`. Resolves both cwd and `.app` `Contents/Resources/`.
+ */
+pub fun metal_load_font(path string) bool
+  if path.len == 0 then
+    return false
+  end
+  unsafe
+    let pool *void = mtl_pool_push()
+    let ns_path *void = mtl_ns_string(path)
+    let fm *void = mtl_id(mtl_get_class("NSFileManager" as *char), mtl_sel("defaultManager" as *char))
+    let exists uint64 = mtl_id_id(fm, mtl_sel("fileExistsAtPath:" as *char), ns_path) as uint64
+    if exists == 0 then
+      let bundle *void = mtl_id(mtl_get_class("NSBundle" as *char), mtl_sel("mainBundle" as *char))
+      if bundle != null then
+        let res_dir *void = mtl_id(bundle, mtl_sel("resourcePath" as *char))
+        if res_dir != null then
+          ns_path = mtl_id_id(res_dir, mtl_sel("stringByAppendingPathComponent:" as *char), ns_path)
+        end
+      end
+    end
+    let url *void = mtl_id_id(mtl_get_class("NSURL" as *char), mtl_sel("fileURLWithPath:" as *char), ns_path)
+    if url == null then
+      mtl_pool_pop(pool)
+      return false
+    end
+    /* kCTFontManagerScopeProcess = 1 */
+    let ok int8 = CTFontManagerRegisterFontsForURL(url, 1, null)
+    mtl_pool_pop(pool)
+    return ok != 0
+  end
+end
+
+/*
+ * Measure a single-line UTF-8 string in logical points using CoreText.
+ */
+pub fun metal_measure_text(text string, font_size float, font_name string, mut out_w float, mut out_h float)
+  out_w = 0.0
+  out_h = 0.0
+  if text.len == 0 then
+    return
+  end
+  unsafe
+    let pool *void = mtl_pool_push()
+    let use_font string = font_name
+    if use_font.len == 0 then
+      use_font = "HelveticaNeue"
+    end
+    let ct_font *void = CTFontCreateWithName(mtl_ns_string(use_font), font_size, null)
+    let k_font *void = mtl_ns_string("NSFont")
+    let dict *void = mtl_id(mtl_get_class("NSMutableDictionary" as *char), mtl_sel("alloc" as *char))
+    dict = mtl_id(dict, mtl_sel("init" as *char))
+    if ct_font != null then
+      mtl_dict_obj_key(dict, mtl_sel("setObject:forKey:" as *char), ct_font, k_font)
+    end
+    let astr *void = mtl_id(mtl_get_class("NSAttributedString" as *char), mtl_sel("alloc" as *char))
+    astr = mtl_init_attr_str(astr, mtl_sel("initWithString:attributes:" as *char), mtl_ns_string(text), dict)
+    let line *void = CTLineCreateWithAttributedString(astr)
+    let bounds CGRect = CTLineGetBoundsWithOptions(line, 0)
+    let ascent float = font_size
+    let descent float = font_size * 0.25
+    if ct_font != null then
+      ascent = CTFontGetAscent(ct_font)
+      descent = CTFontGetDescent(ct_font)
+    end
+    out_w = bounds.width
+    out_h = ascent + descent
+    CFRelease(line)
+    mtl_void(astr, mtl_sel("release" as *char))
+    mtl_void(dict, mtl_sel("release" as *char))
+    if ct_font != null then
+      CFRelease(ct_font)
+    end
+    mtl_pool_pop(pool)
+  end
+end
+
+/*
+ * Rasterize a UTF-8 string into a crisp Retina white RGBA `MTLTexture` using
+ * CoreText (tint at draw time with any RGBA color).
+ */
+pub fun metal_create_text_texture(&st MetalState, text string, font_size float, font_name string) TextureHandle
+  unsafe
+    if st.device == null ||
+       text.len == 0 then
+      return TextureHandle(null, 0, 0)
+    end
+
+    let scale float = st.scale
+    if scale <= 0.0 then
+      scale = 1.0
+    end
+
+    let pool *void = mtl_pool_push()
+    let use_font string = font_name
+    if use_font.len == 0 then
+      use_font = "HelveticaNeue"
+    end
+    let ct_font *void = CTFontCreateWithName(mtl_ns_string(use_font), font_size * scale, null)
+    let white *void = mtl_color_rgba(mtl_get_class("NSColor" as *char), mtl_sel("colorWithRed:green:blue:alpha:" as *char), 1.0, 1.0, 1.0, 1.0)
+    let k_font *void = mtl_ns_string("NSFont")
+    let k_color *void = mtl_ns_string("NSColor")
+    let dict *void = mtl_id(mtl_get_class("NSMutableDictionary" as *char), mtl_sel("alloc" as *char))
+    dict = mtl_id(dict, mtl_sel("init" as *char))
+    if ct_font != null then
+      mtl_dict_obj_key(dict, mtl_sel("setObject:forKey:" as *char), ct_font, k_font)
+    end
+    mtl_dict_obj_key(dict, mtl_sel("setObject:forKey:" as *char), white, k_color)
+
+    let astr *void = mtl_id(mtl_get_class("NSAttributedString" as *char), mtl_sel("alloc" as *char))
+    astr = mtl_init_attr_str(astr, mtl_sel("initWithString:attributes:" as *char), mtl_ns_string(text), dict)
+    let line *void = CTLineCreateWithAttributedString(astr)
+    let bounds CGRect = CTLineGetBoundsWithOptions(line, 0)
+    let ascent float = font_size * scale
+    let descent float = font_size * scale * 0.25
+    if ct_font != null then
+      ascent = CTFontGetAscent(ct_font)
+      descent = CTFontGetDescent(ct_font)
+    end
+
+    let pad float = 2.0 * scale
+    let w int64 = (bounds.width + pad * 2.0) as int64
+    let h int64 = (ascent + descent + pad * 2.0) as int64
+    if w < 1 then
+      w = 1
+    end
+    if h < 1 then
+      h = 1
+    end
+
+    let bpr uint64 = (w * 4) as uint64
+    let buf *void = mtl_malloc(bpr * (h as uint64))
+    let cs *void = CGColorSpaceCreateDeviceRGB()
+    let ctx *void = CGBitmapContextCreate(buf, w as uint64, h as uint64, 8, bpr, cs, 1)
+    let fr CGRect = CGRect(0.0, 0.0, w as float, h as float)
+    CGContextClearRect(ctx, fr)
+    /*
+     * Position the baseline using true CoreText descent + padding so the
+     * rasterized texture's top/bottom edges tightly hug the font's cap/descent
+     * box and `text_centered` needs zero magic pixel nudges.
+     */
+    let baseline float = descent + pad
+    CGContextSetTextPosition(ctx, pad - bounds.x, baseline)
+    CTLineDraw(line, ctx)
+
+    let tex TextureHandle = metal_create_texture_rgba(st, buf, w, h)
+    CGContextRelease(ctx)
+    CGColorSpaceRelease(cs)
+    mtl_free(buf)
+    CFRelease(line)
+    mtl_void(astr, mtl_sel("release" as *char))
+    mtl_void(dict, mtl_sel("release" as *char))
+    if ct_font != null then
+      CFRelease(ct_font)
+    end
+    mtl_pool_pop(pool)
+    return tex
+  end
+end
+
+pub fun metal_destroy_texture(mut tex TextureHandle)
+  unsafe
+    if tex.mtl_tex != null then
+      mtl_void(tex.mtl_tex, mtl_sel("release" as *char))
+      tex.mtl_tex = null
+    end
+    tex.width = 0
+    tex.height = 0
+  end
+end
+
+pub fun metal_destroy(mut st MetalState)
+  unsafe
+    if st.pool != null then
+      mtl_pool_pop(st.pool)
+      st.pool = null
+    end
+    st.tex_pipeline = null
+    st.pipeline = null
+    st.layer = null
+    st.queue = null
+    st.device = null
+    st.cmd_buf = null
+    st.drawable = null
+    st.encoder = null
+  end
+end

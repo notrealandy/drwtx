@@ -1,0 +1,1234 @@
+import std:math
+import std:vec
+import macos:metal
+
+pub struct Color
+  r float
+  g float
+  b float
+  a float
+end
+
+pub struct Vec2
+  x float
+  y float
+end
+
+pub struct Rect
+  x float
+  y float
+  w float
+  h float
+end
+
+/*
+ * CSS-style color constructors (`r, g, b` in 0..255, `a` in 0.0..1.0).
+ */
+pub fun color_rgb(r int64, g int64, b int64) Color
+  return Color((r as float) / 255.0, (g as float) / 255.0, (b as float) / 255.0, 1.0)
+end
+
+pub fun color_rgba(r int64, g int64, b int64, a float) Color
+  return Color((r as float) / 255.0, (g as float) / 255.0, (b as float) / 255.0, a)
+end
+
+pub fun color_rgbf(r float, g float, b float, a float) Color
+  return Color(r, g, b, a)
+end
+
+fun hex_nibble(ch char) int64
+  let c int64 = ch as int64
+  if c >= 48 &&
+     c <= 57 then
+    return c - 48
+  else if c >= 65 &&
+          c <= 70 then
+    return c - 55
+  else if c >= 97 &&
+          c <= 102 then
+    return c - 87
+  end
+  return 0
+end
+
+pub fun hex(code string) Color
+  return hexa(code, 1.0)
+end
+
+pub fun hexa(code string, alpha float) Color
+  let off int64 = 0
+  if code.len > 0 &&
+     code[0] == '#' then
+    off = 1
+  end
+  if code.len < off + 6 then
+    return Color(1.0, 1.0, 1.0, alpha)
+  end
+  let r int64 = hex_nibble(code[off]) * 16 + hex_nibble(code[off + 1])
+  let g int64 = hex_nibble(code[off + 2]) * 16 + hex_nibble(code[off + 3])
+  let b int64 = hex_nibble(code[off + 4]) * 16 + hex_nibble(code[off + 5])
+  return Color((r as float) / 255.0, (g as float) / 255.0, (b as float) / 255.0, alpha)
+end
+
+pub fun color_white() Color
+  return Color(1.0, 1.0, 1.0, 1.0)
+end
+
+pub fun color_black() Color
+  return Color(0.0, 0.0, 0.0, 1.0)
+end
+
+pub fun color_transparent() Color
+  return Color(0.0, 0.0, 0.0, 0.0)
+end
+
+pub struct Transform2D
+  tx float
+  ty float
+  rot float
+  scale float
+end
+
+pub struct ClipRect
+  x float
+  y float
+  w float
+  h float
+  radius float
+end
+
+pub struct Texture
+  handle TextureHandle
+  width int64
+  height int64
+end
+
+struct CachedText
+  text string
+  font_size float
+  font_name string
+  handle TextureHandle
+end
+
+struct CachedWrapped
+  text string
+  max_w float
+  font_size float
+  font_name string
+  line_start int64
+  line_count int64
+end
+
+pub struct Renderer
+  state MetalState
+  quads Vec<QuadInstance>
+  clips Vec<ClipRect>
+  transforms Vec<Transform2D>
+  text_cache Vec<CachedText>
+  wrap_cache Vec<CachedWrapped>
+  wrap_lines Vec<string>
+  cache_scale float
+  default_font string
+end
+
+/*
+ * Return the active 2D transform from the top of the stack.
+ */
+fun active_xform(&r Renderer) Transform2D
+  let ts Vec<Transform2D> = r.transforms
+  if ts.len == 0 then
+    return Transform2D(0.0, 0.0, 0.0, 1.0)
+  end
+  return vec:get<Transform2D>(&ts, ts.len - 1)
+end
+
+/*
+ * Return the active clip rect from the top of the stack (or disabled `cw=0`).
+ */
+fun active_clip(&r Renderer) ClipRect
+  let cs Vec<ClipRect> = r.clips
+  if cs.len == 0 then
+    return ClipRect(0.0, 0.0, 0.0, 0.0, 0.0)
+  end
+  return vec:get<ClipRect>(&cs, cs.len - 1)
+end
+
+/*
+ * Release all cached CoreText glyph textures (used on DPI scale change or destroy).
+ */
+fun clear_text_cache(mut r Renderer)
+  let tc Vec<CachedText> = r.text_cache
+  for i in 0..tc.len do
+    let item CachedText = vec:get<CachedText>(&tc, i)
+    let h TextureHandle = item.handle
+    metal:metal_destroy_texture(mut h)
+  end
+  tc.len = 0
+  r.text_cache = tc
+
+  let wc Vec<CachedWrapped> = r.wrap_cache
+  wc.len = 0
+  r.wrap_cache = wc
+
+  let wl Vec<string> = r.wrap_lines
+  wl.len = 0
+  r.wrap_lines = wl
+end
+
+/*
+ * Create a GPU-accelerated `drwtx` renderer attached to a native view handle
+ * (from `wintx:native_view(&win)`).
+ */
+pub fun new(view *void, width float, height float, scale float) Renderer
+  let st MetalState = metal:metal_create(view, width, height, scale)
+  return Renderer(st, vec:new<QuadInstance>(), vec:new<ClipRect>(), vec:new<Transform2D>(), vec:new<CachedText>(), vec:new<CachedWrapped>(), vec:new<string>(), scale, "HelveticaNeue-Bold")
+end
+
+/*
+ * Set the default font name used by `text`, `text_centered`, and `text_wrapped`.
+ */
+pub fun set_font(mut r Renderer, font_name string)
+  if font_name.len > 0 then
+    r.default_font = font_name
+  end
+end
+
+/*
+ * Update the renderer surface size and Retina backing scale after resize.
+ * Automatically clears the internal text cache if the display scale changed.
+ */
+pub fun resize(mut r Renderer, width float, height float, scale float)
+  let st MetalState = r.state
+  metal:metal_resize(mut st, width, height, scale)
+  r.state = st
+  if scale != r.cache_scale then
+    clear_text_cache(mut r)
+    r.cache_scale = scale
+  end
+end
+
+/*
+ * Begin a new frame, clearing the surface to `(red, green, blue, alpha)`.
+ */
+pub fun begin(mut r Renderer, red float, green float, blue float, alpha float) bool
+  let q Vec<QuadInstance> = r.quads
+  q.len = 0
+  r.quads = q
+
+  let cs Vec<ClipRect> = r.clips
+  cs.len = 0
+  r.clips = cs
+
+  let ts Vec<Transform2D> = r.transforms
+  ts.len = 0
+  r.transforms = ts
+
+  let st MetalState = r.state
+  let ok bool = metal:metal_begin(mut st, red, green, blue, alpha)
+  r.state = st
+  return ok
+end
+
+/*
+ * Push a 2D GPU transform (translate to `(tx, ty)`, rotate by `rot_rad`,
+ * uniform scale). Applies to all subsequent rects, circles, images, text, etc.
+ */
+pub fun push_transform(mut r Renderer, tx float, ty float, rot_rad float, scale float)
+  let ts Vec<Transform2D> = r.transforms
+  vec:push<Transform2D>(mut ts, Transform2D(tx, ty, rot_rad, scale))
+  r.transforms = ts
+end
+
+/*
+ * Pop the most recently pushed 2D transform.
+ */
+pub fun pop_transform(mut r Renderer)
+  let ts Vec<Transform2D> = r.transforms
+  if ts.len > 0 then
+    ts.len = ts.len - 1
+    r.transforms = ts
+  end
+end
+
+/*
+ * Push a rectangular scissor clip (automatically intersected with parent clip).
+ */
+pub fun push_clip(mut r Renderer, x float, y float, w float, h float)
+  push_rounded_clip(mut r, x, y, w, h, 0.0)
+end
+
+/*
+ * Push a rounded-corner scissor clip (automatically intersected with parent clip).
+ */
+pub fun push_rounded_clip(mut r Renderer, x float, y float, w float, h float, radius float)
+  let nx float = x
+  let ny float = y
+  let nr float = x + w
+  let nb float = y + h
+  let nrad float = radius
+
+  let cs Vec<ClipRect> = r.clips
+  if cs.len > 0 then
+    let p ClipRect = vec:get<ClipRect>(&cs, cs.len - 1)
+    if p.x > nx then
+      nx = p.x
+    end
+    if p.y > ny then
+      ny = p.y
+    end
+    let pr float = p.x + p.w
+    let pb float = p.y + p.h
+    if pr < nr then
+      nr = pr
+    end
+    if pb < nb then
+      nb = pb
+    end
+    if p.radius > 0.0 &&
+       (nrad == 0.0 || p.radius < nrad) then
+      nrad = p.radius
+    end
+  end
+
+  let cw float = nr - nx
+  let ch float = nb - ny
+  if cw < 0.0 then
+    cw = 0.0
+  end
+  if ch < 0.0 then
+    ch = 0.0
+  end
+
+  vec:push<ClipRect>(mut cs, ClipRect(nx, ny, cw, ch, nrad))
+  r.clips = cs
+end
+
+/*
+ * Pop the most recently pushed clip rect.
+ */
+pub fun pop_clip(mut r Renderer)
+  let cs Vec<ClipRect> = r.clips
+  if cs.len > 0 then
+    cs.len = cs.len - 1
+    r.clips = cs
+  end
+end
+
+/*
+ * Build a `QuadInstance` inheriting active clip and GPU transform state.
+ */
+fun push_quad(
+  mut r Renderer,
+  x float,
+  y float,
+  w float,
+  h float,
+  red float,
+  green float,
+  blue float,
+  alpha float,
+  r2 float,
+  g2 float,
+  b2 float,
+  a2 float,
+  radius float,
+  border_w float,
+  softness float,
+  kind float,
+  gx float,
+  gy float
+)
+  let c ClipRect = active_clip(&r)
+  let xf Transform2D = active_xform(&r)
+  let q Vec<QuadInstance> = r.quads
+  vec:push<QuadInstance>(mut q, QuadInstance(
+    x as f32, y as f32, w as f32, h as f32,
+    red as f32, green as f32, blue as f32, alpha as f32,
+    r2 as f32, g2 as f32, b2 as f32, a2 as f32,
+    radius as f32, border_w as f32, softness as f32, kind as f32,
+    c.x as f32, c.y as f32, c.w as f32, c.h as f32,
+    gx as f32, gy as f32, c.radius as f32, 0.0 as f32,
+    xf.tx as f32, xf.ty as f32, xf.rot as f32, xf.scale as f32,
+    0.0 as f32, 0.0 as f32, 1.0 as f32, 1.0 as f32
+  ))
+  r.quads = q
+end
+
+pub fun rect(mut r Renderer, x float, y float, w float, h float, red float, green float, blue float, alpha float)
+  rounded_rect_bordered(mut r, x, y, w, h, 0.0, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, 0.0)
+end
+
+pub fun rounded_rect(mut r Renderer, x float, y float, w float, h float, radius float, red float, green float, blue float, alpha float)
+  rounded_rect_bordered(mut r, x, y, w, h, radius, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, 0.0)
+end
+
+pub fun rounded_rect_bordered(
+  mut r Renderer,
+  x float,
+  y float,
+  w float,
+  h float,
+  radius float,
+  red float,
+  green float,
+  blue float,
+  alpha float,
+  border_w float,
+  br float,
+  bg float,
+  bb float,
+  ba float
+)
+  push_quad(mut r, x, y, w, h, red, green, blue, alpha, br, bg, bb, ba, radius, border_w, 0.0, 0.0, 0.0, 0.0)
+end
+
+pub fun circle(mut r Renderer, cx float, cy float, radius float, red float, green float, blue float, alpha float)
+  let d float = radius * 2.0
+  rounded_rect_bordered(mut r, cx - radius, cy - radius, d, d, radius, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, 0.0)
+end
+
+pub fun circle_bordered(
+  mut r Renderer,
+  cx float,
+  cy float,
+  radius float,
+  red float,
+  green float,
+  blue float,
+  alpha float,
+  border_w float,
+  br float,
+  bg float,
+  bb float,
+  ba float
+)
+  let d float = radius * 2.0
+  rounded_rect_bordered(mut r, cx - radius, cy - radius, d, d, radius, red, green, blue, alpha, border_w, br, bg, bb, ba)
+end
+
+pub fun ellipse(mut r Renderer, cx float, cy float, rx float, ry float, red float, green float, blue float, alpha float)
+  ellipse_bordered(mut r, cx, cy, rx, ry, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, 0.0)
+end
+
+pub fun ellipse_bordered(
+  mut r Renderer,
+  cx float,
+  cy float,
+  rx float,
+  ry float,
+  red float,
+  green float,
+  blue float,
+  alpha float,
+  border_w float,
+  br float,
+  bg float,
+  bb float,
+  ba float
+)
+  push_quad(mut r, cx - rx, cy - ry, rx * 2.0, ry * 2.0, red, green, blue, alpha, br, bg, bb, ba, 0.0, border_w, 0.0, 7.0, 0.0, 0.0)
+end
+
+pub fun pie_slice(mut r Renderer, cx float, cy float, radius float, start_rad float, end_rad float, red float, green float, blue float, alpha float)
+  let d float = radius * 2.0
+  push_quad(mut r, cx - radius, cy - radius, d, d, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, radius, 0.0, 0.0, 8.0, start_rad, end_rad)
+end
+
+pub fun line(mut r Renderer, x1 float, y1 float, x2 float, y2 float, thickness float, red float, green float, blue float, alpha float)
+  push_quad(mut r, x1, y1, x2, y2, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, thickness, 2.0, 0.0, 0.0)
+end
+
+pub fun bezier(
+  mut r Renderer,
+  x0 float,
+  y0 float,
+  x1 float,
+  y1 float,
+  x2 float,
+  y2 float,
+  thickness float,
+  red float,
+  green float,
+  blue float,
+  alpha float
+)
+  let steps int64 = 20
+  let px float = x0
+  let py float = y0
+  for i in 1..(steps + 1) do
+    let t float = (i as float) / (steps as float)
+    let u float = 1.0 - t
+    let nx float = u * u * x0 + 2.0 * u * t * x1 + t * t * x2
+    let ny float = u * u * y0 + 2.0 * u * t * y1 + t * t * y2
+    line(mut r, px, py, nx, ny, thickness, red, green, blue, alpha)
+    px = nx
+    py = ny
+  end
+end
+
+pub fun cubic_bezier(
+  mut r Renderer,
+  x0 float,
+  y0 float,
+  x1 float,
+  y1 float,
+  x2 float,
+  y2 float,
+  x3 float,
+  y3 float,
+  thickness float,
+  red float,
+  green float,
+  blue float,
+  alpha float
+)
+  let steps int64 = 28
+  let px float = x0
+  let py float = y0
+  for i in 1..(steps + 1) do
+    let t float = (i as float) / (steps as float)
+    let u float = 1.0 - t
+    let u2 float = u * u
+    let t2 float = t * t
+    let nx float = u2 * u * x0 + 3.0 * u2 * t * x1 + 3.0 * u * t2 * x2 + t2 * t * x3
+    let ny float = u2 * u * y0 + 3.0 * u2 * t * y1 + 3.0 * u * t2 * y2 + t2 * t * y3
+    line(mut r, px, py, nx, ny, thickness, red, green, blue, alpha)
+    px = nx
+    py = ny
+  end
+end
+
+pub fun dashed_line(
+  mut r Renderer,
+  x1 float,
+  y1 float,
+  x2 float,
+  y2 float,
+  thickness float,
+  dash_len float,
+  gap_len float,
+  red float,
+  green float,
+  blue float,
+  alpha float
+)
+  let dx float = x2 - x1
+  let dy float = y2 - y1
+  let len float = math:sqrt(dx * dx + dy * dy)
+  if len <= 0.001 ||
+     dash_len <= 0.0 then
+    return
+  end
+  let ux float = dx / len
+  let uy float = dy / len
+  let pos float = 0.0
+  let stride float = dash_len + gap_len
+  if stride <= 0.001 then
+    stride = dash_len
+  end
+  while pos < len do
+    let end_p float = pos + dash_len
+    if end_p > len then
+      end_p = len
+    end
+    line(mut r, x1 + ux * pos, y1 + uy * pos, x1 + ux * end_p, y1 + uy * end_p, thickness, red, green, blue, alpha)
+    pos = pos + stride
+  end
+end
+
+pub fun dashed_rounded_rect(
+  mut r Renderer,
+  x float,
+  y float,
+  w float,
+  h float,
+  thickness float,
+  dash_len float,
+  gap_len float,
+  red float,
+  green float,
+  blue float,
+  alpha float
+)
+  dashed_line(mut r, x, y, x + w, y, thickness, dash_len, gap_len, red, green, blue, alpha)
+  dashed_line(mut r, x + w, y, x + w, y + h, thickness, dash_len, gap_len, red, green, blue, alpha)
+  dashed_line(mut r, x + w, y + h, x, y + h, thickness, dash_len, gap_len, red, green, blue, alpha)
+  dashed_line(mut r, x, y + h, x, y, thickness, dash_len, gap_len, red, green, blue, alpha)
+end
+
+pub fun arc(mut r Renderer, cx float, cy float, radius float, thickness float, start_rad float, end_rad float, red float, green float, blue float, alpha float)
+  let outer float = radius + thickness * 0.5 + 2.0
+  let d float = outer * 2.0
+  push_quad(mut r, cx - outer, cy - outer, d, d, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, radius, 0.0, thickness, 5.0, start_rad, end_rad)
+end
+
+pub fun triangle(mut r Renderer, x0 float, y0 float, x1 float, y1 float, x2 float, y2 float, red float, green float, blue float, alpha float)
+  push_quad(mut r, x0, y0, x1, y1, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, x2, y2)
+end
+
+pub fun regular_polygon(mut r Renderer, cx float, cy float, radius float, sides int64, rot_rad float, red float, green float, blue float, alpha float)
+  if sides < 3 then
+    return
+  end
+  let step float = 6.283185307179586 / (sides as float)
+  for i in 0..sides do
+    let a0 float = rot_rad + (i as float) * step
+    let a1 float = rot_rad + ((i + 1) as float) * step
+    triangle(
+      mut r,
+      cx, cy,
+      cx + math:cos(a0) * radius, cy + math:sin(a0) * radius,
+      cx + math:cos(a1) * radius, cy + math:sin(a1) * radius,
+      red, green, blue, alpha
+    )
+  end
+end
+
+pub fun star(mut r Renderer, cx float, cy float, outer_r float, inner_r float, points int64, rot_rad float, red float, green float, blue float, alpha float)
+  if points < 3 then
+    return
+  end
+  let total int64 = points * 2
+  let step float = 6.283185307179586 / (total as float)
+  for i in 0..total do
+    let r0 float = inner_r
+    let r1 float = outer_r
+    if i % 2 == 0 then
+      r0 = outer_r
+      r1 = inner_r
+    end
+    let a0 float = rot_rad + (i as float) * step
+    let a1 float = rot_rad + ((i + 1) as float) * step
+    triangle(
+      mut r,
+      cx, cy,
+      cx + math:cos(a0) * r0, cy + math:sin(a0) * r0,
+      cx + math:cos(a1) * r1, cy + math:sin(a1) * r1,
+      red, green, blue, alpha
+    )
+  end
+end
+
+pub fun drop_shadow(mut r Renderer, x float, y float, w float, h float, radius float, blur float, red float, green float, blue float, alpha float)
+  push_quad(mut r, x, y, w, h, red, green, blue, alpha, 0.0, 0.0, 0.0, 0.0, radius, 0.0, blur, 1.0, 0.0, 0.0)
+end
+
+pub fun gradient_rect(
+  mut r Renderer,
+  x float,
+  y float,
+  w float,
+  h float,
+  radius float,
+  r1 float,
+  g1 float,
+  b1 float,
+  a1 float,
+  r2 float,
+  g2 float,
+  b2 float,
+  a2 float,
+  dir_x float,
+  dir_y float
+)
+  push_quad(mut r, x, y, w, h, r1, g1, b1, a1, r2, g2, b2, a2, radius, 0.0, 0.0, 3.0, dir_x, dir_y)
+end
+
+pub fun radial_gradient_circle(
+  mut r Renderer,
+  cx float,
+  cy float,
+  radius float,
+  r1 float,
+  g1 float,
+  b1 float,
+  a1 float,
+  r2 float,
+  g2 float,
+  b2 float,
+  a2 float
+)
+  let d float = radius * 2.0
+  push_quad(mut r, cx - radius, cy - radius, d, d, r1, g1, b1, a1, r2, g2, b2, a2, radius, 0.0, 0.0, 4.0, 0.0, 0.0)
+end
+
+/*
+ * Register a custom font file (`.ttf`, `.otf`, `.ttc`) for this process so it
+ * can be passed by PostScript name to `draw_text`, `draw_text_wrapped`, and
+ * `measure_text`. Works for both `toxc run` and bundled `.app` resources.
+ */
+pub fun load_font(path string) bool
+  return metal:metal_load_font(path)
+end
+
+pub fun measure_text(text string, font_size float, font_name string, mut out_w float, mut out_h float)
+  metal:metal_measure_text(text, font_size, font_name, mut out_w, mut out_h)
+end
+
+/*
+ * Load an image file (PNG, JPG, WebP, ICNS, GIF, TIFF, BMP, HEIC, or SVG)
+ * into a GPU texture.
+ */
+pub fun load_image(&r Renderer, path string) Texture
+  if path.len >= 4 &&
+     path[path.len - 4..path.len] == ".svg" then
+    return load_svg(&r, path, 256)
+  end
+  let th TextureHandle = metal:metal_load_texture(&r.state, path)
+  return Texture(th, th.width, th.height)
+end
+
+/*
+ * Rasterize an SVG file at the requested pixel resolution into a GPU texture.
+ */
+pub fun load_svg(&r Renderer, path string, size int64) Texture
+  let th TextureHandle = metal:metal_load_svg(&r.state, path, size)
+  return Texture(th, th.width, th.height)
+end
+
+/*
+ * Create an offscreen render-target texture (`w x h` pixels) you can draw into
+ * with `begin_target` / `end_target` and composite back with `draw_texture`.
+ */
+pub fun create_target(&r Renderer, width int64, height int64) Texture
+  let th TextureHandle = metal:metal_create_render_target(&r.state, width, height)
+  return Texture(th, th.width, th.height)
+end
+
+pub fun begin_target(mut r Renderer, &target Texture, red float, green float, blue float, alpha float) bool
+  let q Vec<QuadInstance> = r.quads
+  q.len = 0
+  r.quads = q
+
+  let cs Vec<ClipRect> = r.clips
+  cs.len = 0
+  r.clips = cs
+
+  let ts Vec<Transform2D> = r.transforms
+  ts.len = 0
+  r.transforms = ts
+
+  let st MetalState = r.state
+  let ok bool = metal:metal_begin_target(mut st, target.handle.mtl_tex, target.width as float, target.height as float, red, green, blue, alpha)
+  r.state = st
+  return ok
+end
+
+pub fun end_target(mut r Renderer, orig_w float, orig_h float)
+  let st MetalState = r.state
+  let q Vec<QuadInstance> = r.quads
+  metal:metal_end_target(mut st, q.ptr, q.len, orig_w, orig_h)
+  q.len = 0
+  r.quads = q
+  r.state = st
+end
+
+pub fun create_text(&r Renderer, text string, font_size float, font_name string) Texture
+  let th TextureHandle = metal:metal_create_text_texture(&r.state, text, font_size, font_name)
+  return Texture(th, th.width, th.height)
+end
+
+/*
+ * Draw a UV sub-rect `(u0, v0)..(u1, v1)` of a texture (for sprite sheets,
+ * icon atlases, and 9-slice rendering). Honors active clip & GPU transform.
+ */
+pub fun draw_texture_region(
+  mut r Renderer,
+  &tex Texture,
+  x float,
+  y float,
+  w float,
+  h float,
+  radius float,
+  u0 float,
+  v0 float,
+  u1 float,
+  v1 float,
+  tint_r float,
+  tint_g float,
+  tint_b float,
+  tint_a float
+)
+  let q Vec<QuadInstance> = r.quads
+  if q.len > 0 then
+    metal:metal_flush_quads(&r.state, q.ptr, q.len)
+    q.len = 0
+    r.quads = q
+  end
+
+  let c ClipRect = active_clip(&r)
+  let xf Transform2D = active_xform(&r)
+  let inst QuadInstance = QuadInstance(
+    x as f32, y as f32, w as f32, h as f32,
+    tint_r as f32, tint_g as f32, tint_b as f32, tint_a as f32,
+    0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+    radius as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+    c.x as f32, c.y as f32, c.w as f32, c.h as f32,
+    0.0 as f32, 0.0 as f32, c.radius as f32, 0.0 as f32,
+    xf.tx as f32, xf.ty as f32, xf.rot as f32, xf.scale as f32,
+    u0 as f32, v0 as f32, u1 as f32, v1 as f32
+  )
+  metal:metal_draw_texture(&r.state, tex.handle.mtl_tex, inst)
+end
+
+pub fun draw_texture(
+  mut r Renderer,
+  &tex Texture,
+  x float,
+  y float,
+  w float,
+  h float,
+  radius float,
+  tint_r float,
+  tint_g float,
+  tint_b float,
+  tint_a float
+)
+  draw_texture_region(mut r, tex, x, y, w, h, radius, 0.0, 0.0, 1.0, 1.0, tint_r, tint_g, tint_b, tint_a)
+end
+
+/*
+ * Draw a texture stretched using 9-slice insets (keeps corners crisp at any size).
+ */
+pub fun draw_nine_slice(
+  mut r Renderer,
+  &tex Texture,
+  x float,
+  y float,
+  w float,
+  h float,
+  inset float,
+  tint_r float,
+  tint_g float,
+  tint_b float,
+  tint_a float
+)
+  if tex.width <= 0 ||
+     tex.height <= 0 then
+    return
+  end
+  let du float = inset / (tex.width as float)
+  let dv float = inset / (tex.height as float)
+  let cw float = w - inset * 2.0
+  let ch float = h - inset * 2.0
+  if cw < 0.0 then
+    cw = 0.0
+  end
+  if ch < 0.0 then
+    ch = 0.0
+  end
+  draw_texture_region(mut r, tex, x, y, inset, inset, 0.0, 0.0, 0.0, du, dv, tint_r, tint_g, tint_b, tint_a)
+  draw_texture_region(mut r, tex, x + inset, y, cw, inset, 0.0, du, 0.0, 1.0 - du, dv, tint_r, tint_g, tint_b, tint_a)
+  draw_texture_region(mut r, tex, x + inset + cw, y, inset, inset, 0.0, 1.0 - du, 0.0, 1.0, dv, tint_r, tint_g, tint_b, tint_a)
+  draw_texture_region(mut r, tex, x, y + inset, inset, ch, 0.0, 0.0, dv, du, 1.0 - dv, tint_r, tint_g, tint_b, tint_a)
+  draw_texture_region(mut r, tex, x + inset, y + inset, cw, ch, 0.0, du, dv, 1.0 - du, 1.0 - dv, tint_r, tint_g, tint_b, tint_a)
+  draw_texture_region(mut r, tex, x + inset + cw, y + inset, inset, ch, 0.0, 1.0 - du, dv, 1.0, 1.0 - dv, tint_r, tint_g, tint_b, tint_a)
+  draw_texture_region(mut r, tex, x, y + inset + ch, inset, inset, 0.0, 0.0, 1.0 - dv, du, 1.0, tint_r, tint_g, tint_b, tint_a)
+  draw_texture_region(mut r, tex, x + inset, y + inset + ch, cw, inset, 0.0, du, 1.0 - dv, 1.0 - du, 1.0, tint_r, tint_g, tint_b, tint_a)
+  draw_texture_region(mut r, tex, x + inset + cw, y + inset + ch, inset, inset, 0.0, 1.0 - du, 1.0 - dv, 1.0, 1.0, tint_r, tint_g, tint_b, tint_a)
+end
+
+pub fun draw_text_tex(mut r Renderer, &tex Texture, x float, y float, red float, green float, blue float, alpha float)
+  let s float = r.state.scale
+  if s <= 0.0 then
+    s = 1.0
+  end
+  draw_texture(mut r, tex, x, y, (tex.width as float) / s, (tex.height as float) / s, 0.0, red, green, blue, alpha)
+end
+
+pub fun draw_text(
+  mut r Renderer,
+  text string,
+  x float,
+  y float,
+  font_size float,
+  font_name string,
+  red float,
+  green float,
+  blue float,
+  alpha float
+)
+  if text.len == 0 then
+    return
+  end
+
+  let found int64 = -1
+  let tc Vec<CachedText> = r.text_cache
+  for i in 0..tc.len do
+    let entry CachedText = vec:get<CachedText>(&tc, i)
+    if entry.font_size == font_size &&
+       entry.font_name == font_name &&
+       entry.text == text then
+      found = i
+      break
+    end
+  end
+
+  if found < 0 then
+    let th TextureHandle = metal:metal_create_text_texture(&r.state, text, font_size, font_name)
+    found = tc.len
+    vec:push<CachedText>(mut tc, CachedText(text.copy(), font_size, font_name.copy(), th))
+    r.text_cache = tc
+  end
+
+  let hit CachedText = vec:get<CachedText>(&tc, found)
+  let q Vec<QuadInstance> = r.quads
+  if q.len > 0 then
+    metal:metal_flush_quads(&r.state, q.ptr, q.len)
+    q.len = 0
+    r.quads = q
+  end
+
+  let s float = r.state.scale
+  if s <= 0.0 then
+    s = 1.0
+  end
+  let c ClipRect = active_clip(&r)
+  let xf Transform2D = active_xform(&r)
+  let inst QuadInstance = QuadInstance(
+    x as f32, y as f32, ((hit.handle.width as float) / s) as f32, ((hit.handle.height as float) / s) as f32,
+    red as f32, green as f32, blue as f32, alpha as f32,
+    0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+    0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+    c.x as f32, c.y as f32, c.w as f32, c.h as f32,
+    0.0 as f32, 0.0 as f32, c.radius as f32, 0.0 as f32,
+    xf.tx as f32, xf.ty as f32, xf.rot as f32, xf.scale as f32,
+    0.0 as f32, 0.0 as f32, 1.0 as f32, 1.0 as f32
+  )
+  metal:metal_draw_texture(&r.state, hit.handle.mtl_tex, inst)
+end
+
+pub fun draw_text_wrapped(
+  mut r Renderer,
+  text string,
+  x float,
+  y float,
+  max_w float,
+  line_gap float,
+  font_size float,
+  font_name string,
+  red float,
+  green float,
+  blue float,
+  alpha float
+)
+  if text.len == 0 then
+    return
+  end
+
+  /*
+   * Cache word-wrapping results keyed on `(text, bucket_w, font_size, font_name)`
+   * quantized to 24px buckets so continuous drag-resizing doesn't re-run
+   * CoreText layout on every single pixel.
+   */
+  let bucket_w float = (((max_w / 24.0) as int64) as float) * 24.0
+  let found int64 = -1
+  let wc Vec<CachedWrapped> = r.wrap_cache
+  for ci in 0..wc.len do
+    let e CachedWrapped = vec:get<CachedWrapped>(&wc, ci)
+    if e.max_w == bucket_w &&
+       e.font_size == font_size &&
+       e.font_name == font_name &&
+       e.text == text then
+      found = ci
+      break
+    end
+  end
+
+  if found < 0 then
+    if wc.len >= 32 then
+      wc.len = 0
+      let wl_rst Vec<string> = r.wrap_lines
+      wl_rst.len = 0
+      r.wrap_lines = wl_rst
+    end
+    let wl Vec<string> = r.wrap_lines
+    let start_idx int64 = wl.len
+    let cur_line string = ""
+    let i int64 = 0
+    let n int64 = text.len
+
+    while i <= n do
+      let is_end bool = i == n
+      let is_nl bool = false
+      if !is_end &&
+         text[i] == '\n' then
+        is_nl = true
+      end
+
+      if is_end || is_nl then
+        if cur_line.len > 0 then
+          vec:push<string>(mut wl, cur_line.copy())
+        else if is_nl then
+          vec:push<string>(mut wl, "")
+        end
+        cur_line = ""
+        i += 1
+        continue
+      end
+
+      let ws int64 = i
+      while i < n && text[i] != ' ' && text[i] != '\n' do
+        i += 1
+      end
+      let word string = text[ws..i]
+      let cand string = word
+      if cur_line.len > 0 then
+        cand = cur_line + " " + word
+      end
+
+      let mw float = 0.0
+      let mh float = 0.0
+      measure_text(cand, font_size, font_name, mut mw, mut mh)
+      if cur_line.len > 0 &&
+         mw > bucket_w then
+        vec:push<string>(mut wl, cur_line.copy())
+        cur_line = word
+      else
+        cur_line = cand
+      end
+
+      if i < n &&
+         text[i] == ' ' then
+        i += 1
+      end
+    end
+
+    let count int64 = wl.len - start_idx
+    r.wrap_lines = wl
+    found = wc.len
+    vec:push<CachedWrapped>(mut wc, CachedWrapped(text.copy(), bucket_w, font_size, font_name.copy(), start_idx, count))
+    r.wrap_cache = wc
+  end
+
+  let hit CachedWrapped = vec:get<CachedWrapped>(&wc, found)
+  let lines Vec<string> = r.wrap_lines
+  let line_step float = font_size * 1.4 + line_gap
+  let cur_y float = y
+  for li in 0..hit.line_count do
+    let ln string = vec:get<string>(&lines, hit.line_start + li)
+    if ln.len > 0 then
+      draw_text(mut r, ln, x, cur_y, font_size, font_name, red, green, blue, alpha)
+    end
+    cur_y = cur_y + line_step
+  end
+end
+
+pub fun empty_texture() Texture
+  unsafe
+    return Texture(TextureHandle(null, 0, 0), 0, 0)
+  end
+end
+
+pub fun destroy_texture(move tex Texture)
+  let h TextureHandle = tex.handle
+  metal:metal_destroy_texture(mut h)
+  tex.handle = h
+  tex.width = 0
+  tex.height = 0
+end
+
+/*
+ * Request a transaction-synchronized present for the next frame only (use
+ * inside live window-resize callbacks so the Metal frame stays locked to the
+ * AppKit window border with zero rubber-banding).
+ */
+pub fun request_sync_present(mut r Renderer)
+  let st MetalState = r.state
+  st.sync_present = true
+  r.state = st
+end
+
+/*
+ * Clean ergonomic `Color` / `Rect` drawing helpers (replaces 14-arg float calls).
+ */
+pub fun fill_rect(mut r Renderer, box Rect, col Color)
+  rect(mut r, box.x, box.y, box.w, box.h, col.r, col.g, col.b, col.a)
+end
+
+pub fun fill_round_rect(mut r Renderer, box Rect, radius float, col Color)
+  rounded_rect(mut r, box.x, box.y, box.w, box.h, radius, col.r, col.g, col.b, col.a)
+end
+
+pub fun panel(mut r Renderer, box Rect, radius float, fill Color, border_w float, border Color)
+  rounded_rect_bordered(mut r, box.x, box.y, box.w, box.h, radius, fill.r, fill.g, fill.b, fill.a, border_w, border.r, border.g, border.b, border.a)
+end
+
+pub fun fill_circle(mut r Renderer, cx float, cy float, radius float, col Color)
+  circle(mut r, cx, cy, radius, col.r, col.g, col.b, col.a)
+end
+
+pub fun stroke_circle(mut r Renderer, cx float, cy float, radius float, fill Color, border_w float, border Color)
+  circle_bordered(mut r, cx, cy, radius, fill.r, fill.g, fill.b, fill.a, border_w, border.r, border.g, border.b, border.a)
+end
+
+pub fun grad_box(mut r Renderer, box Rect, radius float, c1 Color, c2 Color, dir_x float, dir_y float)
+  gradient_rect(mut r, box.x, box.y, box.w, box.h, radius, c1.r, c1.g, c1.b, c1.a, c2.r, c2.g, c2.b, c2.a, dir_x, dir_y)
+end
+
+pub fun shadow_box(mut r Renderer, box Rect, radius float, blur float, col Color)
+  drop_shadow(mut r, box.x, box.y, box.w, box.h, radius, blur, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_line(mut r Renderer, x1 float, y1 float, x2 float, y2 float, thickness float, col Color)
+  line(mut r, x1, y1, x2, y2, thickness, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_dashed_line(mut r Renderer, x1 float, y1 float, x2 float, y2 float, thickness float, dash_len float, gap_len float, col Color)
+  dashed_line(mut r, x1, y1, x2, y2, thickness, dash_len, gap_len, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_dashed_rect(mut r Renderer, box Rect, thickness float, dash_len float, gap_len float, col Color)
+  dashed_rounded_rect(mut r, box.x, box.y, box.w, box.h, thickness, dash_len, gap_len, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_bezier(mut r Renderer, x0 float, y0 float, x1 float, y1 float, x2 float, y2 float, thickness float, col Color)
+  bezier(mut r, x0, y0, x1, y1, x2, y2, thickness, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_cubic_bezier(mut r Renderer, x0 float, y0 float, x1 float, y1 float, x2 float, y2 float, x3 float, y3 float, thickness float, col Color)
+  cubic_bezier(mut r, x0, y0, x1, y1, x2, y2, x3, y3, thickness, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_arc(mut r Renderer, cx float, cy float, radius float, thickness float, start_rad float, end_rad float, col Color)
+  arc(mut r, cx, cy, radius, thickness, start_rad, end_rad, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_pie(mut r Renderer, cx float, cy float, radius float, start_rad float, end_rad float, col Color)
+  pie_slice(mut r, cx, cy, radius, start_rad, end_rad, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_triangle(mut r Renderer, x0 float, y0 float, x1 float, y1 float, x2 float, y2 float, col Color)
+  triangle(mut r, x0, y0, x1, y1, x2, y2, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_polygon(mut r Renderer, cx float, cy float, radius float, sides int64, rot_rad float, col Color)
+  regular_polygon(mut r, cx, cy, radius, sides, rot_rad, col.r, col.g, col.b, col.a)
+end
+
+pub fun draw_star(mut r Renderer, cx float, cy float, outer_r float, inner_r float, points int64, rot_rad float, col Color)
+  star(mut r, cx, cy, outer_r, inner_r, points, rot_rad, col.r, col.g, col.b, col.a)
+end
+
+pub fun fill_ellipse(mut r Renderer, cx float, cy float, rx float, ry float, col Color)
+  ellipse(mut r, cx, cy, rx, ry, col.r, col.g, col.b, col.a)
+end
+
+pub fun stroke_ellipse(mut r Renderer, cx float, cy float, rx float, ry float, fill Color, border_w float, border Color)
+  ellipse_bordered(mut r, cx, cy, rx, ry, fill.r, fill.g, fill.b, fill.a, border_w, border.r, border.g, border.b, border.a)
+end
+
+/*
+ * Draw a cached string using the renderer's default font and a `Color`.
+ */
+pub fun text(mut r Renderer, label string, x float, y float, size float, col Color)
+  draw_text(mut r, label, x, y, size, r.default_font, col.r, col.g, col.b, col.a)
+end
+
+/*
+ * Draw a cached string centered exactly on `(cx, cy)` using real CoreText
+ * texture bounds — zero per-frame `measure_text` calls and zero magic offsets.
+ */
+pub fun text_centered(mut r Renderer, label string, cx float, cy float, size float, col Color)
+  if label.len == 0 then
+    return
+  end
+  let font_name string = r.default_font
+  let found int64 = -1
+  let tc Vec<CachedText> = r.text_cache
+  for i in 0..tc.len do
+    let entry CachedText = vec:get<CachedText>(&tc, i)
+    if entry.font_size == size &&
+       entry.font_name == font_name &&
+       entry.text == label then
+      found = i
+      break
+    end
+  end
+  if found < 0 then
+    let th TextureHandle = metal:metal_create_text_texture(&r.state, label, size, font_name)
+    found = tc.len
+    vec:push<CachedText>(mut tc, CachedText(label.copy(), size, font_name.copy(), th))
+    r.text_cache = tc
+  end
+
+  let hit CachedText = vec:get<CachedText>(&tc, found)
+  let s float = r.state.scale
+  if s <= 0.0 then
+    s = 1.0
+  end
+  let lw float = (hit.handle.width as float) / s
+  let lh float = (hit.handle.height as float) / s
+
+  let q Vec<QuadInstance> = r.quads
+  if q.len > 0 then
+    metal:metal_flush_quads(&r.state, q.ptr, q.len)
+    q.len = 0
+    r.quads = q
+  end
+
+  let c ClipRect = active_clip(&r)
+  let xf Transform2D = active_xform(&r)
+  let inst QuadInstance = QuadInstance(
+    (cx - lw * 0.5) as f32, (cy - lh * 0.5) as f32, lw as f32, lh as f32,
+    col.r as f32, col.g as f32, col.b as f32, col.a as f32,
+    0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+    0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+    c.x as f32, c.y as f32, c.w as f32, c.h as f32,
+    0.0 as f32, 0.0 as f32, c.radius as f32, 0.0 as f32,
+    xf.tx as f32, xf.ty as f32, xf.rot as f32, xf.scale as f32,
+    0.0 as f32, 0.0 as f32, 1.0 as f32, 1.0 as f32
+  )
+  metal:metal_draw_texture(&r.state, hit.handle.mtl_tex, inst)
+end
+
+/*
+ * Return cached logical text width/height using the renderer's default font
+ * (zero per-frame CoreText layout cost once cached).
+ */
+pub fun text_size(mut r Renderer, label string, size float, mut out_w float, mut out_h float)
+  out_w = 0.0
+  out_h = 0.0
+  if label.len == 0 then
+    return
+  end
+  let font_name string = r.default_font
+  let found int64 = -1
+  let tc Vec<CachedText> = r.text_cache
+  for i in 0..tc.len do
+    let entry CachedText = vec:get<CachedText>(&tc, i)
+    if entry.font_size == size &&
+       entry.font_name == font_name &&
+       entry.text == label then
+      found = i
+      break
+    end
+  end
+  if found < 0 then
+    let th TextureHandle = metal:metal_create_text_texture(&r.state, label, size, font_name)
+    found = tc.len
+    vec:push<CachedText>(mut tc, CachedText(label.copy(), size, font_name.copy(), th))
+    r.text_cache = tc
+  end
+  let hit CachedText = vec:get<CachedText>(&tc, found)
+  let s float = r.state.scale
+  if s <= 0.0 then
+    s = 1.0
+  end
+  out_w = (hit.handle.width as float) / s
+  out_h = (hit.handle.height as float) / s
+end
+
+pub fun end_frame(mut r Renderer)
+  let st MetalState = r.state
+  let q Vec<QuadInstance> = r.quads
+  metal:metal_end(mut st, q.ptr, q.len)
+  r.state = st
+end
+
+pub fun destroy(move r Renderer)
+  clear_text_cache(mut r)
+  let st MetalState = r.state
+  metal:metal_destroy(mut st)
+  r.state = st
+end
