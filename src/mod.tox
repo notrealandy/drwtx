@@ -1014,6 +1014,10 @@ pub fun draw_text_wrapped(
   end
 end
 
+pub fun resolve_resource(path string) string
+  return metal:metal_resolve_resource(path)
+end
+
 pub fun empty_texture() Texture
   unsafe
     return Texture(TextureHandle(null, 0, 0), 0, 0)

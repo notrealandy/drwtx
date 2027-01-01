@@ -1,4 +1,4 @@
 [package]
 name = "drwtx"
 version = "0.1.0"
-description = "GPU-accelerated 2D/3D drawing library for Tox (Metal backend on macOS)"
+description = "GPU-accelerated 2D/3D drawing library for Tox"

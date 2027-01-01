@@ -1,14 +1,17 @@
 # drwtx
 
+- 3D support will be added soon as well as linux and windows support
+
 GPU-accelerated 2D drawing library for Tox, backed by **Metal** on macOS (`CAMetalLayer` + runtime-compiled SDF shaders, zero external `.metallib` build step).
 
-Pairs directly with [`wintx`](../wintx).
+Pairs directly with `wintx`.
 
 ---
 
 ## Quick Start
 
 ```tox
+import std:time
 import @toxlibs::wintx
 import @toxlibs::drwtx
 
@@ -27,13 +30,22 @@ pub fun main()
   r:set_font("HelveticaNeue-Bold")
   win:show()
 
+  let ev Event = Event(EVENT_NONE, KEY_UNKNOWN, 0, MOUSE_NONE, 0.0, 0.0, 0.0, 0.0)
+
   while win:is_open() do
-    let ev Event = win:poll_event()
-    if ev.kind == EVENT_KEY_DOWN &&
-       ev.key == KEY_ESCAPE then
-      win:close()
-    else if ev.kind == EVENT_RESIZE then
-      r:resize(win.width, win.height, win:backing_scale())
+    let frame_t0 int64 = time:now_ms()
+
+    while win:next_event(mut ev) do
+      if ev.kind == EVENT_KEY_DOWN &&
+         ev.key == KEY_ESCAPE then
+        win:close()
+      else if ev.kind == EVENT_RESIZE then
+        r:resize(win.width, win.height, win:backing_scale())
+      end
+    end
+
+    if !win:is_open() then
+      break
     end
 
     if r:begin(0.06, 0.07, 0.10, 0.72) then
@@ -42,6 +54,12 @@ pub fun main()
       r:panel(card, 18.0, drwtx:hex("#1F2633"), 1.5, drwtx:hexa("#6699FF", 0.55))
       r:text_centered("Hello drwtx!", 200.0, 130.0, 22.0, drwtx:color_white())
       r:end_frame()
+    end
+
+    /* Cap to ~60 Hz so the loop doesn't burn 30–50W spinning uncapped */
+    let elapsed int64 = time:now_ms() - frame_t0
+    if elapsed < 16 then
+      time:sleep_ms(16 - elapsed)
     end
   end
 

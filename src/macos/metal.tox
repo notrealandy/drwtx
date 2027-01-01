@@ -677,6 +677,34 @@ end
  * using CoreText so it can be used by PostScript name in `draw_text` and
  * `measure_text`. Resolves both cwd and `.app` `Contents/Resources/`.
  */
+pub fun metal_resolve_resource(path string) string
+  unsafe
+    let pool *void = mtl_pool_push()
+    let resolved *void = mtl_ns_string(path)
+    let fm *void = mtl_id(mtl_get_class("NSFileManager" as *char), mtl_sel("defaultManager" as *char))
+    let exists uint64 = mtl_id_id(fm, mtl_sel("fileExistsAtPath:" as *char), resolved) as uint64
+    let out string = path
+
+    if exists == 0 then
+      let bundle *void = mtl_id(mtl_get_class("NSBundle" as *char), mtl_sel("mainBundle" as *char))
+      if bundle != null then
+        let res_dir *void = mtl_id(bundle, mtl_sel("resourcePath" as *char))
+        if res_dir != null then
+          let full_ns *void = mtl_id_id(res_dir, mtl_sel("stringByAppendingPathComponent:" as *char), resolved)
+          let cstr *char = mtl_id(full_ns, mtl_sel("UTF8String" as *char)) as *char
+          if cstr != null then
+            let tmp string = cstr as string
+            out = tmp.copy()
+          end
+        end
+      end
+    end
+
+    mtl_pool_pop(pool)
+    return out
+  end
+end
+
 pub fun metal_load_font(path string) bool
   if path.len == 0 then
     return false
