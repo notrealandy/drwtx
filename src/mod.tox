@@ -662,7 +662,7 @@ pub fun load_font(path string) bool
 end
 
 pub fun measure_text(text string, font_size float, font_name string, mut out_w float, mut out_h float)
-  metal:metal_measure_text(text, font_size, font_name, mut out_w, mut out_h)
+  metal:metal_measure_text(text, font_size, font_name, 2.0, mut out_w, mut out_h)
 end
 
 /*
@@ -788,6 +788,50 @@ pub fun draw_texture(
 end
 
 /*
+ * Draw a texture with a GPU 17-tap Gaussian blur of `blur` logical pixels.
+ */
+pub fun draw_texture_blurred(
+  mut r Renderer,
+  &tex Texture,
+  x float,
+  y float,
+  w float,
+  h float,
+  radius float,
+  blur float,
+  tint_r float,
+  tint_g float,
+  tint_b float,
+  tint_a float
+)
+  if blur <= 0.1 then
+    draw_texture(mut r, tex, x, y, w, h, radius, tint_r, tint_g, tint_b, tint_a)
+    return
+  end
+
+  let q Vec<QuadInstance> = r.quads
+  if q.len > 0 then
+    metal:metal_flush_quads(&r.state, q.ptr, q.len)
+    q.len = 0
+    r.quads = q
+  end
+
+  let c ClipRect = active_clip(&r)
+  let xf Transform2D = active_xform(&r)
+  let inst QuadInstance = QuadInstance(
+    x as f32, y as f32, w as f32, h as f32,
+    tint_r as f32, tint_g as f32, tint_b as f32, tint_a as f32,
+    0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+    radius as f32, 0.0 as f32, blur as f32, 9.0 as f32,
+    c.x as f32, c.y as f32, c.w as f32, c.h as f32,
+    0.0 as f32, 0.0 as f32, c.radius as f32, 0.0 as f32,
+    xf.tx as f32, xf.ty as f32, xf.rot as f32, xf.scale as f32,
+    0.0 as f32, 0.0 as f32, 1.0 as f32, 1.0 as f32
+  )
+  metal:metal_draw_texture_blurred(&r.state, tex.handle.mtl_tex, inst)
+end
+
+/*
  * Draw a texture stretched using 9-slice insets (keeps corners crisp at any size).
  */
 pub fun draw_nine_slice(
@@ -896,6 +940,77 @@ pub fun draw_text(
     0.0 as f32, 0.0 as f32, 1.0 as f32, 1.0 as f32
   )
   metal:metal_draw_texture(&r.state, hit.handle.mtl_tex, inst)
+end
+
+/*
+ * Draw cached CoreText text through the GPU Gaussian blur shader (ideal for
+ * Apple Music-style blurred inactive lyrics or soft text glows).
+ */
+pub fun draw_text_blurred(
+  mut r Renderer,
+  text string,
+  x float,
+  y float,
+  font_size float,
+  font_name string,
+  blur float,
+  red float,
+  green float,
+  blue float,
+  alpha float
+)
+  if text.len == 0 then
+    return
+  end
+  if blur <= 0.1 then
+    draw_text(mut r, text, x, y, font_size, font_name, red, green, blue, alpha)
+    return
+  end
+
+  let found int64 = -1
+  let tc Vec<CachedText> = r.text_cache
+  for i in 0..tc.len do
+    let entry CachedText = vec:get<CachedText>(&tc, i)
+    if entry.font_size == font_size &&
+       entry.font_name == font_name &&
+       entry.text == text then
+      found = i
+      break
+    end
+  end
+
+  if found < 0 then
+    let th TextureHandle = metal:metal_create_text_texture(&r.state, text, font_size, font_name)
+    found = tc.len
+    vec:push<CachedText>(mut tc, CachedText(text.copy(), font_size, font_name.copy(), th))
+    r.text_cache = tc
+  end
+
+  let hit CachedText = vec:get<CachedText>(&tc, found)
+  let q Vec<QuadInstance> = r.quads
+  if q.len > 0 then
+    metal:metal_flush_quads(&r.state, q.ptr, q.len)
+    q.len = 0
+    r.quads = q
+  end
+
+  let s float = r.state.scale
+  if s <= 0.0 then
+    s = 1.0
+  end
+  let c ClipRect = active_clip(&r)
+  let xf Transform2D = active_xform(&r)
+  let inst QuadInstance = QuadInstance(
+    x as f32, y as f32, ((hit.handle.width as float) / s) as f32, ((hit.handle.height as float) / s) as f32,
+    red as f32, green as f32, blue as f32, alpha as f32,
+    0.0 as f32, 0.0 as f32, 0.0 as f32, 0.0 as f32,
+    0.0 as f32, 0.0 as f32, blur as f32, 9.0 as f32,
+    c.x as f32, c.y as f32, c.w as f32, c.h as f32,
+    0.0 as f32, 0.0 as f32, c.radius as f32, 0.0 as f32,
+    xf.tx as f32, xf.ty as f32, xf.rot as f32, xf.scale as f32,
+    0.0 as f32, 0.0 as f32, 1.0 as f32, 1.0 as f32
+  )
+  metal:metal_draw_texture_blurred(&r.state, hit.handle.mtl_tex, inst)
 end
 
 pub fun draw_text_wrapped(

@@ -113,6 +113,7 @@ extern fun CGContextClearRect(ctx *void, rect CGRect)
 extern fun CTLineCreateWithAttributedString(attr_str *void) *void
 extern fun CTLineDraw(line *void, ctx *void)
 extern fun CTLineGetBoundsWithOptions(line *void, options uint64) CGRect
+extern fun CTLineGetTypographicBounds(line *void, ascent *float, descent *float, leading *float) float
 extern fun CTFontCreateWithName(name *void, size float, matrix *void) *void
 extern fun CTFontGetAscent(font *void) float
 extern fun CTFontGetDescent(font *void) float
@@ -147,23 +148,34 @@ extern fun objc_msgSend(self *void, op *void, pf uint64, w uint64, h uint64, mip
 extern fun objc_msgSend(self *void, op *void, region *void, mip uint64, bytes *void, bpr uint64) as mtl_tex_replace
 extern fun objc_msgSend(self *void, op *void, str *void, attrs *void) *void as mtl_init_attr_str
 extern fun objc_msgSend(self *void, op *void, obj *void, key *void) *void as mtl_dict_obj_key
+extern fun objc_msgSend(self *void, op *void, bytes *void, len uint64, enc uint64) *void as mtl_init_bytes_len_enc
 extern fun objc_msgSend(self *void, op *void, rect *void, ctx *void, hints *void) *void as mtl_cg_image
 extern fun malloc(size uint64) *void as mtl_malloc
 extern fun free(ptr *void) as mtl_free
 extern fun system(cmd *char) int32 as mtl_system
 
+/*
+ * Build an autoreleased `NSString` from exact `text.len` UTF-8 bytes so
+ * non-null-terminated slices (e.g. caret prefixes, IME, emojis) never return
+ * `nil` and crash `NSAttributedString initWithString:attributes:`.
+ */
 fun mtl_ns_string(text string) *void
   unsafe
-    return mtl_id_cstr(
-      mtl_get_class("NSString" as *char),
-      mtl_sel("stringWithUTF8String:" as *char),
-      text as *char
-    )
+    let cls *void = mtl_get_class("NSString" as *char)
+    if text.len == 0 then
+      return mtl_id_cstr(cls, mtl_sel("stringWithUTF8String:" as *char), "" as *char)
+    end
+    let s *void = mtl_id(cls, mtl_sel("alloc" as *char))
+    s = mtl_init_bytes_len_enc(s, mtl_sel("initWithBytes:length:encoding:" as *char), (text as *char) as *void, text.len as uint64, 4)
+    if s == null then
+      return mtl_id_cstr(cls, mtl_sel("stringWithUTF8String:" as *char), "" as *char)
+    end
+    return mtl_id(s, mtl_sel("autorelease" as *char))
   end
 end
 
 fun metal_shader_source() string
-  return "#include <metal_stdlib>\nusing namespace metal;\nstruct Quad {\n  float4 rect;\n  float4 color;\n  float4 color2;\n  float4 params;\n  float4 clip_rect;\n  float4 extra;\n  float4 xform;\n  float4 uv_rect;\n};\nstruct VOut {\n  float4 pos [[position]];\n  float2 screen_px;\n  float2 local_px;\n  float2 half_sz;\n  float2 uv;\n  float4 color;\n  float4 color2;\n  float4 params;\n  float4 clip_rect;\n  float4 extra;\n  float4 line_pts;\n};\nvertex VOut vs_quad(\n  uint vid [[vertex_id]],\n  uint iid [[instance_id]],\n  constant Quad *quads [[buffer(0)]],\n  constant float2 &viewport [[buffer(1)]]\n) {\n  const float2 corners[6] = {\n    float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0),\n    float2(1.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0)\n  };\n  Quad q = quads[iid];\n  float2 c = corners[vid];\n  float kind = q.params.w;\n  float2 box_pos = q.rect.xy;\n  float2 box_sz = q.rect.zw;\n  float pad = 0.0;\n  if (kind == 1.0) {\n    pad = q.params.z * 2.5 + 2.0;\n    box_pos -= float2(pad);\n    box_sz += float2(pad * 2.0);\n  } else if (kind == 2.0) {\n    float half_t = q.params.z * 0.5 + 2.0;\n    float2 mn = min(q.rect.xy, q.rect.zw) - float2(half_t);\n    float2 mx = max(q.rect.xy, q.rect.zw) + float2(half_t);\n    box_pos = mn;\n    box_sz = mx - mn;\n  } else if (kind == 6.0) {\n    float2 p0 = q.rect.xy;\n    float2 p1 = q.rect.zw;\n    float2 p2 = float2(q.extra.x, q.extra.y);\n    float2 mn = min(p0, min(p1, p2)) - float2(2.0);\n    float2 mx = max(p0, max(p1, p2)) + float2(2.0);\n    box_pos = mn;\n    box_sz = mx - mn;\n  }\n  float2 px = box_pos + c * box_sz;\n  float2 sc = px;\n  if (q.xform.w != 0.0) {\n    float s = q.xform.w;\n    float ang = q.xform.z;\n    float ca = cos(ang);\n    float sa = sin(ang);\n    float2 scaled = px * s;\n    sc = float2(scaled.x * ca - scaled.y * sa, scaled.x * sa + scaled.y * ca) + q.xform.xy;\n  }\n  float2 ndc = float2((sc.x / viewport.x) * 2.0 - 1.0, 1.0 - (sc.y / viewport.y) * 2.0);\n  VOut o;\n  o.pos = float4(ndc, 0.0, 1.0);\n  o.screen_px = sc;\n  o.uv = mix(q.uv_rect.xy, q.uv_rect.zw, c);\n  o.color = q.color;\n  o.color2 = q.color2;\n  o.params = q.params;\n  o.clip_rect = q.clip_rect;\n  o.extra = q.extra;\n  o.line_pts = q.rect;\n  if (kind == 1.0) {\n    o.half_sz = q.rect.zw * 0.5;\n    o.local_px = px - (q.rect.xy + o.half_sz);\n  } else {\n    o.half_sz = box_sz * 0.5;\n    o.local_px = c * box_sz - o.half_sz;\n  }\n  return o;\n}\nstatic inline float sd_rounded_box(float2 p, float2 b, float r) {\n  float rad = min(r, min(b.x, b.y));\n  float2 d = abs(p) - (b - float2(rad));\n  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - rad;\n}\nstatic inline float sd_triangle(float2 p, float2 p0, float2 p1, float2 p2) {\n  float2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;\n  float2 v0 = p - p0, v1 = p - p1, v2 = p - p2;\n  float2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 0.0001), 0.0, 1.0);\n  float2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 0.0001), 0.0, 1.0);\n  float2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 0.0001), 0.0, 1.0);\n  float s = sign(e0.x * e2.y - e0.y * e2.x);\n  float2 d = min(min(float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),\n                     float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),\n                     float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));\n  return -sqrt(d.x) * sign(d.y);\n}\nstatic inline bool in_clip(float2 p, float4 cr, float rad) {\n  if (cr.z <= 0.0) return true;\n  float2 hs = cr.zw * 0.5;\n  return sd_rounded_box(p - (cr.xy + hs), hs, rad) <= 0.0;\n}\nfragment float4 fs_quad(VOut in [[stage_in]]) {\n  if (!in_clip(in.screen_px, in.clip_rect, in.extra.z)) discard_fragment();\n  float kind = in.params.w;\n  if (kind == 1.0) {\n    float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n    float soft = max(in.params.z, 1.0);\n    float a = 1.0 - smoothstep(-soft * 0.25, soft * 1.6, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 2.0) {\n    float2 p0 = in.line_pts.xy;\n    float2 p1 = in.line_pts.zw;\n    float2 pa = (in.local_px + in.half_sz) + min(p0, p1) - float2(in.params.z * 0.5 + 2.0) - p0;\n    float2 ba = p1 - p0;\n    float denom = max(dot(ba, ba), 0.0001);\n    float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);\n    float dist = length(pa - ba * h) - in.params.z * 0.5;\n    float aa = max(fwidth(dist), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 5.0) {\n    float dist_r = abs(length(in.local_px) - in.params.x) - in.params.z * 0.5;\n    float ang = atan2(in.local_px.y, in.local_px.x);\n    if (ang < 0.0) ang += 6.2831853;\n    float a0 = in.extra.x;\n    float a1 = in.extra.y;\n    float sweep = a1 - a0;\n    if (sweep < 0.0) sweep += 6.2831853;\n    float rel = ang - a0;\n    if (rel < 0.0) rel += 6.2831853;\n    if (rel > sweep) discard_fragment();\n    float aa = max(fwidth(dist_r), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist_r);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 6.0) {\n    float2 p0 = in.line_pts.xy;\n    float2 p1 = in.line_pts.zw;\n    float2 p2 = float2(in.extra.x, in.extra.y);\n    float2 pt = (in.local_px + in.half_sz) + min(p0, min(p1, p2)) - float2(2.0);\n    float dist = sd_triangle(pt, p0, p1, p2);\n    float aa = max(fwidth(dist), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 7.0) {\n    float2 p = in.local_px / max(in.half_sz, float2(0.0001));\n    float dist = (length(p) - 1.0) * min(in.half_sz.x, in.half_sz.y);\n    float aa = max(fwidth(dist), 0.75);\n    float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n    if (outer_a <= 0.001) discard_fragment();\n    float bw = in.params.y;\n    if (bw > 0.0) {\n      float mask = smoothstep(-aa, aa, dist + bw);\n      float4 rgb = mix(in.color, in.color2, mask);\n      return float4(rgb.rgb, rgb.a * outer_a);\n    }\n    return float4(in.color.rgb, in.color.a * outer_a);\n  }\n  if (kind == 8.0) {\n    float dist_r = length(in.local_px) - in.params.x;\n    float ang = atan2(in.local_px.y, in.local_px.x);\n    if (ang < 0.0) ang += 6.2831853;\n    float a0 = in.extra.x;\n    float a1 = in.extra.y;\n    float sweep = a1 - a0;\n    if (sweep < 0.0) sweep += 6.2831853;\n    float rel = ang - a0;\n    if (rel < 0.0) rel += 6.2831853;\n    if (rel > sweep) discard_fragment();\n    float aa = max(fwidth(dist_r), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist_r);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n  float aa = max(fwidth(dist), 0.75);\n  float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n  if (outer_a <= 0.001) discard_fragment();\n  float4 base_col = in.color;\n  if (kind == 3.0) {\n    float2 dir = in.extra.xy;\n    float t = clamp(dot(in.uv - 0.5, dir) + 0.5, 0.0, 1.0);\n    base_col = mix(in.color, in.color2, t);\n  } else if (kind == 4.0) {\n    float t = clamp(length(in.local_px) / max(min(in.half_sz.x, in.half_sz.y), 0.0001), 0.0, 1.0);\n    base_col = mix(in.color, in.color2, t);\n  }\n  float bw = in.params.y;\n  if (bw > 0.0 && kind != 3.0 && kind != 4.0) {\n    float inner = dist + bw;\n    float border_mask = smoothstep(-aa, aa, inner);\n    float4 rgb = mix(base_col, in.color2, border_mask);\n    return float4(rgb.rgb, rgb.a * outer_a);\n  }\n  return float4(base_col.rgb, base_col.a * outer_a);\n}\nfragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n  if (!in_clip(in.screen_px, in.clip_rect, in.extra.z)) discard_fragment();\n  float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n  float aa = max(fwidth(dist), 0.75);\n  float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n  if (outer_a <= 0.001) discard_fragment();\n  constexpr sampler smp(filter::linear, address::clamp_to_edge);\n  float4 s = tex.sample(smp, in.uv);\n  float4 out_c = s * in.color;\n  return float4(out_c.rgb, out_c.a * outer_a);\n}\n"
+  return "#include <metal_stdlib>\nusing namespace metal;\nstruct Quad {\n  float4 rect;\n  float4 color;\n  float4 color2;\n  float4 params;\n  float4 clip_rect;\n  float4 extra;\n  float4 xform;\n  float4 uv_rect;\n};\nstruct VOut {\n  float4 pos [[position]];\n  float2 screen_px;\n  float2 local_px;\n  float2 half_sz;\n  float2 uv;\n  float4 color;\n  float4 color2;\n  float4 params;\n  float4 clip_rect;\n  float4 extra;\n  float4 line_pts;\n};\nvertex VOut vs_quad(\n  uint vid [[vertex_id]],\n  uint iid [[instance_id]],\n  constant Quad *quads [[buffer(0)]],\n  constant float2 &viewport [[buffer(1)]]\n) {\n  const float2 corners[6] = {\n    float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0),\n    float2(1.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0)\n  };\n  Quad q = quads[iid];\n  float2 c = corners[vid];\n  float kind = q.params.w;\n  float2 box_pos = q.rect.xy;\n  float2 box_sz = q.rect.zw;\n  float pad = 0.0;\n  if (kind == 1.0) {\n    pad = q.params.z * 2.5 + 2.0;\n    box_pos -= float2(pad);\n    box_sz += float2(pad * 2.0);\n  } else if (kind == 9.0) {\n    pad = q.params.z * 2.0 + 2.0;\n    box_pos -= float2(pad);\n    box_sz += float2(pad * 2.0);\n  } else if (kind == 2.0) {\n    float half_t = q.params.z * 0.5 + 2.0;\n    float2 mn = min(q.rect.xy, q.rect.zw) - float2(half_t);\n    float2 mx = max(q.rect.xy, q.rect.zw) + float2(half_t);\n    box_pos = mn;\n    box_sz = mx - mn;\n  } else if (kind == 6.0) {\n    float2 p0 = q.rect.xy;\n    float2 p1 = q.rect.zw;\n    float2 p2 = float2(q.extra.x, q.extra.y);\n    float2 mn = min(p0, min(p1, p2)) - float2(2.0);\n    float2 mx = max(p0, max(p1, p2)) + float2(2.0);\n    box_pos = mn;\n    box_sz = mx - mn;\n  }\n  float2 px = box_pos + c * box_sz;\n  float2 sc = px;\n  if (q.xform.w != 0.0) {\n    float s = q.xform.w;\n    float ang = q.xform.z;\n    float ca = cos(ang);\n    float sa = sin(ang);\n    float2 scaled = px * s;\n    sc = float2(scaled.x * ca - scaled.y * sa, scaled.x * sa + scaled.y * ca) + q.xform.xy;\n  }\n  float2 ndc = float2((sc.x / viewport.x) * 2.0 - 1.0, 1.0 - (sc.y / viewport.y) * 2.0);\n  VOut o;\n  o.pos = float4(ndc, 0.0, 1.0);\n  o.screen_px = sc;\n  if (kind == 9.0) {\n    float2 rel = (px - q.rect.xy) / max(q.rect.zw, float2(1.0));\n    o.uv = mix(q.uv_rect.xy, q.uv_rect.zw, rel);\n  } else {\n    o.uv = mix(q.uv_rect.xy, q.uv_rect.zw, c);\n  }\n  o.color = q.color;\n  o.color2 = q.color2;\n  o.params = q.params;\n  o.clip_rect = q.clip_rect;\n  o.extra = q.extra;\n  o.line_pts = q.rect;\n  if (kind == 1.0 || kind == 9.0) {\n    o.half_sz = q.rect.zw * 0.5;\n    o.local_px = px - (q.rect.xy + o.half_sz);\n  } else {\n    o.half_sz = box_sz * 0.5;\n    o.local_px = c * box_sz - o.half_sz;\n  }\n  return o;\n}\nstatic inline float sd_rounded_box(float2 p, float2 b, float r) {\n  float rad = min(r, min(b.x, b.y));\n  float2 d = abs(p) - (b - float2(rad));\n  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - rad;\n}\nstatic inline float sd_triangle(float2 p, float2 p0, float2 p1, float2 p2) {\n  float2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;\n  float2 v0 = p - p0, v1 = p - p1, v2 = p - p2;\n  float2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 0.0001), 0.0, 1.0);\n  float2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 0.0001), 0.0, 1.0);\n  float2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 0.0001), 0.0, 1.0);\n  float s = sign(e0.x * e2.y - e0.y * e2.x);\n  float2 d = min(min(float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),\n                     float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),\n                     float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));\n  return -sqrt(d.x) * sign(d.y);\n}\nstatic inline bool in_clip(float2 p, float4 cr, float rad) {\n  if (cr.z <= 0.0) return true;\n  float2 hs = cr.zw * 0.5;\n  return sd_rounded_box(p - (cr.xy + hs), hs, rad) <= 0.0;\n}\nfragment float4 fs_quad(VOut in [[stage_in]]) {\n  if (!in_clip(in.screen_px, in.clip_rect, in.extra.z)) discard_fragment();\n  float kind = in.params.w;\n  if (kind == 1.0) {\n    float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n    float soft = max(in.params.z, 1.0);\n    float a = 1.0 - smoothstep(-soft * 0.25, soft * 1.6, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 2.0) {\n    float2 p0 = in.line_pts.xy;\n    float2 p1 = in.line_pts.zw;\n    float2 pa = (in.local_px + in.half_sz) + min(p0, p1) - float2(in.params.z * 0.5 + 2.0) - p0;\n    float2 ba = p1 - p0;\n    float denom = max(dot(ba, ba), 0.0001);\n    float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);\n    float dist = length(pa - ba * h) - in.params.z * 0.5;\n    float aa = max(fwidth(dist), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 5.0) {\n    float dist_r = abs(length(in.local_px) - in.params.x) - in.params.z * 0.5;\n    float ang = atan2(in.local_px.y, in.local_px.x);\n    if (ang < 0.0) ang += 6.2831853;\n    float a0 = in.extra.x;\n    float a1 = in.extra.y;\n    float sweep = a1 - a0;\n    if (sweep < 0.0) sweep += 6.2831853;\n    float rel = ang - a0;\n    if (rel < 0.0) rel += 6.2831853;\n    if (rel > sweep) discard_fragment();\n    float aa = max(fwidth(dist_r), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist_r);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 6.0) {\n    float2 p0 = in.line_pts.xy;\n    float2 p1 = in.line_pts.zw;\n    float2 p2 = float2(in.extra.x, in.extra.y);\n    float2 pt = (in.local_px + in.half_sz) + min(p0, min(p1, p2)) - float2(2.0);\n    float dist = sd_triangle(pt, p0, p1, p2);\n    float aa = max(fwidth(dist), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  if (kind == 7.0) {\n    float2 p = in.local_px / max(in.half_sz, float2(0.0001));\n    float dist = (length(p) - 1.0) * min(in.half_sz.x, in.half_sz.y);\n    float aa = max(fwidth(dist), 0.75);\n    float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n    if (outer_a <= 0.001) discard_fragment();\n    float bw = in.params.y;\n    if (bw > 0.0) {\n      float mask = smoothstep(-aa, aa, dist + bw);\n      float4 rgb = mix(in.color, in.color2, mask);\n      return float4(rgb.rgb, rgb.a * outer_a);\n    }\n    return float4(in.color.rgb, in.color.a * outer_a);\n  }\n  if (kind == 8.0) {\n    float dist_r = length(in.local_px) - in.params.x;\n    float ang = atan2(in.local_px.y, in.local_px.x);\n    if (ang < 0.0) ang += 6.2831853;\n    float a0 = in.extra.x;\n    float a1 = in.extra.y;\n    float sweep = a1 - a0;\n    if (sweep < 0.0) sweep += 6.2831853;\n    float rel = ang - a0;\n    if (rel < 0.0) rel += 6.2831853;\n    if (rel > sweep) discard_fragment();\n    float aa = max(fwidth(dist_r), 0.75);\n    float a = 1.0 - smoothstep(-aa, aa, dist_r);\n    if (a <= 0.001) discard_fragment();\n    return float4(in.color.rgb, in.color.a * a);\n  }\n  float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n  float aa = max(fwidth(dist), 0.75);\n  float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n  if (outer_a <= 0.001) discard_fragment();\n  float4 base_col = in.color;\n  if (kind == 3.0) {\n    float2 dir = in.extra.xy;\n    float t = clamp(dot(in.uv - 0.5, dir) + 0.5, 0.0, 1.0);\n    base_col = mix(in.color, in.color2, t);\n  } else if (kind == 4.0) {\n    float t = clamp(length(in.local_px) / max(min(in.half_sz.x, in.half_sz.y), 0.0001), 0.0, 1.0);\n    base_col = mix(in.color, in.color2, t);\n  }\n  float bw = in.params.y;\n  if (bw > 0.0 && kind != 3.0 && kind != 4.0) {\n    float inner = dist + bw;\n    float border_mask = smoothstep(-aa, aa, inner);\n    float4 rgb = mix(base_col, in.color2, border_mask);\n    return float4(rgb.rgb, rgb.a * outer_a);\n  }\n  return float4(base_col.rgb, base_col.a * outer_a);\n}\nfragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n  if (!in_clip(in.screen_px, in.clip_rect, in.extra.z)) discard_fragment();\n  float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n  float aa = max(fwidth(dist), 0.75);\n  float outer_a = 1.0 - smoothstep(-aa, aa, dist);\n  if (outer_a <= 0.001) discard_fragment();\n  constexpr sampler smp(filter::linear, address::clamp_to_edge);\n  float4 s = tex.sample(smp, in.uv);\n  float4 out_c = s * in.color;\n  return float4(out_c.rgb, out_c.a * outer_a);\n}\nfragment float4 fs_blur(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n  if (!in_clip(in.screen_px, in.clip_rect, in.extra.z)) discard_fragment();\n  float outer_a = 1.0;\n  if (in.params.x > 0.0) {\n    float dist = sd_rounded_box(in.local_px, in.half_sz, in.params.x);\n    float aa = max(fwidth(dist), 0.75);\n    outer_a = 1.0 - smoothstep(-aa, aa, dist);\n    if (outer_a <= 0.001) discard_fragment();\n  }\n  constexpr sampler smp(filter::linear, address::clamp_to_zero);\n  float blur_px = in.params.z;\n  if (blur_px <= 0.1) {\n    float4 s = tex.sample(smp, in.uv) * in.color;\n    return float4(s.rgb, s.a * outer_a);\n  }\n  float2 box_sz = max(in.half_sz * 2.0, float2(1.0));\n  float2 px_to_uv = 1.0 / box_sz;\n  float2 r1 = float2(blur_px * 0.55) * px_to_uv;\n  float2 r2 = float2(blur_px * 1.25) * px_to_uv;\n  float d1 = 0.70710678;\n  float4 acc = tex.sample(smp, in.uv) * 0.18;\n  acc += tex.sample(smp, in.uv + float2(r1.x, 0.0)) * 0.07;\n  acc += tex.sample(smp, in.uv - float2(r1.x, 0.0)) * 0.07;\n  acc += tex.sample(smp, in.uv + float2(0.0, r1.y)) * 0.07;\n  acc += tex.sample(smp, in.uv - float2(0.0, r1.y)) * 0.07;\n  acc += tex.sample(smp, in.uv + float2(d1 * r1.x, d1 * r1.y)) * 0.06;\n  acc += tex.sample(smp, in.uv + float2(-d1 * r1.x, d1 * r1.y)) * 0.06;\n  acc += tex.sample(smp, in.uv + float2(d1 * r1.x, -d1 * r1.y)) * 0.06;\n  acc += tex.sample(smp, in.uv + float2(-d1 * r1.x, -d1 * r1.y)) * 0.06;\n  acc += tex.sample(smp, in.uv + float2(r2.x, 0.0)) * 0.04;\n  acc += tex.sample(smp, in.uv - float2(r2.x, 0.0)) * 0.04;\n  acc += tex.sample(smp, in.uv + float2(0.0, r2.y)) * 0.04;\n  acc += tex.sample(smp, in.uv - float2(0.0, r2.y)) * 0.04;\n  acc += tex.sample(smp, in.uv + float2(d1 * r2.x, d1 * r2.y)) * 0.035;\n  acc += tex.sample(smp, in.uv + float2(-d1 * r2.x, d1 * r2.y)) * 0.035;\n  acc += tex.sample(smp, in.uv + float2(d1 * r2.x, -d1 * r2.y)) * 0.035;\n  acc += tex.sample(smp, in.uv + float2(-d1 * r2.x, -d1 * r2.y)) * 0.035;\n  if (acc.a <= 0.001) discard_fragment();\n  float4 out_c = acc * in.color;\n  return float4(out_c.rgb, out_c.a * outer_a);\n}\n"
 end
 
 pub struct MetalState
@@ -172,6 +184,7 @@ pub struct MetalState
   layer *void
   pipeline *void
   tex_pipeline *void
+  blur_pipeline *void
   pool *void
   cmd_buf *void
   drawable *void
@@ -215,7 +228,7 @@ pub fun metal_create(view *void, width float, height float, scale float) MetalSt
     let dev *void = MTLCreateSystemDefaultDevice()
     if dev == null then
       io:eprintln("drwtx: MTLCreateSystemDefaultDevice failed")
-      return MetalState(null, null, null, null, null, null, null, null, null, width, height, scale, false)
+      return MetalState(null, null, null, null, null, null, null, null, null, null, width, height, scale, false)
     end
 
     let queue *void = mtl_id(dev, mtl_sel("newCommandQueue" as *char))
@@ -252,26 +265,30 @@ pub fun metal_create(view *void, width float, height float, scale float) MetalSt
     )
     if lib == null then
       io:eprintln("drwtx: failed to compile Metal shaders")
-      return MetalState(dev, queue, layer, null, null, null, null, null, null, width, height, scale, false)
+      return MetalState(dev, queue, layer, null, null, null, null, null, null, null, width, height, scale, false)
     end
 
     let vs *void = mtl_id_id(lib, mtl_sel("newFunctionWithName:" as *char), mtl_ns_string("vs_quad"))
     let fs *void = mtl_id_id(lib, mtl_sel("newFunctionWithName:" as *char), mtl_ns_string("fs_quad"))
     let fs_tex *void = mtl_id_id(lib, mtl_sel("newFunctionWithName:" as *char), mtl_ns_string("fs_tex"))
+    let fs_blur *void = mtl_id_id(lib, mtl_sel("newFunctionWithName:" as *char), mtl_ns_string("fs_blur"))
 
     let pso *void = make_pso(dev, vs, fs)
     let tex_pso *void = make_pso(dev, vs, fs_tex)
+    let blur_pso *void = make_pso(dev, vs, fs_blur)
     if pso == null ||
-       tex_pso == null then
+       tex_pso == null ||
+       blur_pso == null then
       io:eprintln("drwtx: failed to create Metal render pipeline")
     end
 
     mtl_void(vs, mtl_sel("release" as *char))
     mtl_void(fs, mtl_sel("release" as *char))
     mtl_void(fs_tex, mtl_sel("release" as *char))
+    mtl_void(fs_blur, mtl_sel("release" as *char))
     mtl_void(lib, mtl_sel("release" as *char))
 
-    return MetalState(dev, queue, layer, pso, tex_pso, null, null, null, null, width, height, scale, false)
+    return MetalState(dev, queue, layer, pso, tex_pso, blur_pso, null, null, null, null, width, height, scale, false)
   end
 end
 
@@ -392,6 +409,30 @@ pub fun metal_draw_texture(&st MetalState, mtl_tex *void, q QuadInstance)
     vp[1] = st.height as f32
 
     mtl_void_id(st.encoder, mtl_sel("setRenderPipelineState:" as *char), st.tex_pipeline)
+    mtl_set_bytes(st.encoder, mtl_sel("setVertexBytes:length:atIndex:" as *char), (&vp[0]) as *void, 8, 1)
+    mtl_set_bytes(st.encoder, mtl_sel("setVertexBytes:length:atIndex:" as *char), (&q) as *void, 128, 0)
+    mtl_set_frag_tex(st.encoder, mtl_sel("setFragmentTexture:atIndex:" as *char), mtl_tex, 0)
+    mtl_draw_inst(st.encoder, mtl_sel("drawPrimitives:vertexStart:vertexCount:instanceCount:" as *char), 3, 0, 6, 1)
+  end
+end
+
+/*
+ * Draw a single textured quad through the 17-tap Gaussian blur shader
+ * (`kind = 9.0`, `softness = blur_px`).
+ */
+pub fun metal_draw_texture_blurred(&st MetalState, mtl_tex *void, q QuadInstance)
+  unsafe
+    if st.encoder == null ||
+       st.blur_pipeline == null ||
+       mtl_tex == null then
+      return
+    end
+
+    let vp [2]f32
+    vp[0] = st.width as f32
+    vp[1] = st.height as f32
+
+    mtl_void_id(st.encoder, mtl_sel("setRenderPipelineState:" as *char), st.blur_pipeline)
     mtl_set_bytes(st.encoder, mtl_sel("setVertexBytes:length:atIndex:" as *char), (&vp[0]) as *void, 8, 1)
     mtl_set_bytes(st.encoder, mtl_sel("setVertexBytes:length:atIndex:" as *char), (&q) as *void, 128, 0)
     mtl_set_frag_tex(st.encoder, mtl_sel("setFragmentTexture:atIndex:" as *char), mtl_tex, 0)
@@ -738,19 +779,23 @@ end
 /*
  * Measure a single-line UTF-8 string in logical points using CoreText.
  */
-pub fun metal_measure_text(text string, font_size float, font_name string, mut out_w float, mut out_h float)
+pub fun metal_measure_text(text string, font_size float, font_name string, scale float, mut out_w float, mut out_h float)
   out_w = 0.0
   out_h = 0.0
   if text.len == 0 then
     return
   end
   unsafe
+    let use_scale float = scale
+    if use_scale <= 0.0 then
+      use_scale = 1.0
+    end
     let pool *void = mtl_pool_push()
     let use_font string = font_name
     if use_font.len == 0 then
       use_font = "HelveticaNeue"
     end
-    let ct_font *void = CTFontCreateWithName(mtl_ns_string(use_font), font_size, null)
+    let ct_font *void = CTFontCreateWithName(mtl_ns_string(use_font), font_size * use_scale, null)
     let k_font *void = mtl_ns_string("NSFont")
     let dict *void = mtl_id(mtl_get_class("NSMutableDictionary" as *char), mtl_sel("alloc" as *char))
     dict = mtl_id(dict, mtl_sel("init" as *char))
@@ -760,15 +805,15 @@ pub fun metal_measure_text(text string, font_size float, font_name string, mut o
     let astr *void = mtl_id(mtl_get_class("NSAttributedString" as *char), mtl_sel("alloc" as *char))
     astr = mtl_init_attr_str(astr, mtl_sel("initWithString:attributes:" as *char), mtl_ns_string(text), dict)
     let line *void = CTLineCreateWithAttributedString(astr)
-    let bounds CGRect = CTLineGetBoundsWithOptions(line, 0)
-    let ascent float = font_size
-    let descent float = font_size * 0.25
-    if ct_font != null then
-      ascent = CTFontGetAscent(ct_font)
-      descent = CTFontGetDescent(ct_font)
+    let ascent float = font_size * use_scale
+    let descent float = font_size * use_scale * 0.25
+    let leading float = 0.0
+    let adv float = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+    if adv < 0.0 then
+      adv = 0.0
     end
-    out_w = bounds.width
-    out_h = ascent + descent
+    out_w = adv / use_scale
+    out_h = (ascent + descent) / use_scale
     CFRelease(line)
     mtl_void(astr, mtl_sel("release" as *char))
     mtl_void(dict, mtl_sel("release" as *char))
@@ -879,6 +924,7 @@ pub fun metal_destroy(mut st MetalState)
       mtl_pool_pop(st.pool)
       st.pool = null
     end
+    st.blur_pipeline = null
     st.tex_pipeline = null
     st.pipeline = null
     st.layer = null
